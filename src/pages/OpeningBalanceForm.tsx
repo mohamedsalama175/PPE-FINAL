@@ -1,6 +1,6 @@
 import * as React from 'react';
 import { useState, useEffect, useMemo } from 'react';
-import { useNavigate, useParams } from 'react-router-dom';
+import { useNavigate, useParams, useSearchParams } from 'react-router-dom';
 import { useStore } from '../store/useStore';
 import { generateId } from '../lib/utils';
 import { PageHeader } from '../components/layout/PageHeader';
@@ -9,7 +9,7 @@ import { Input } from '../components/ui/Input';
 import { Select } from '../components/ui/Select';
 import { StatusBadge } from '../components/ui/StatusBadge';
 import { Trash2, Plus, Info, Upload, Download, AlertTriangle, CheckCircle2, Lock } from 'lucide-react';
-import { OpeningBalance, OpeningBalanceLine } from '../types';
+import { OpeningBalance, OpeningBalanceLine, ReceiptType } from '../types';
 import { downloadCsv, parseCsv } from '../lib/excelService';
 import { SerialEntryBox } from '../components/serials/SerialEntryBox';
 import { normalizeSerial } from '../lib/serials';
@@ -18,6 +18,7 @@ import { useToastStore } from '../store/toastStore';
 export default function OpeningBalanceForm() {
   const navigate = useNavigate();
   const { id } = useParams();
+  const [searchParams] = useSearchParams();
   const { 
     currentUser, 
     locations, 
@@ -37,8 +38,14 @@ export default function OpeningBalanceForm() {
   const isNew = !id;
   const existingDoc = openingBalances.find(ob => ob.id === id);
 
+  // BD-I515: one screen records both. ?type=goods-receipt opens it as a Goods Receipt.
+  const initialType: ReceiptType = searchParams.get('type') === 'goods-receipt' ? 'Goods Receipt' : 'Opening Balance';
+  const refFor = (t: ReceiptType) => `ADJ-${t === 'Goods Receipt' ? 'GR' : 'OB'}-${new Date().getFullYear()}-${Date.now().toString().slice(-5)}`;
   const [formData, setFormData] = useState<Partial<OpeningBalance>>({
-    reference: `ADJ-OB-${new Date().getFullYear()}-${Date.now().toString().slice(-5)}`,
+    receiptType: initialType,
+    supplier: '',
+    deliveryNote: '',
+    reference: refFor(initialType),
     locationId: '',
     referenceDate: new Date().toISOString().split('T')[0],
     notes: '',
@@ -78,14 +85,20 @@ export default function OpeningBalanceForm() {
     return locations.find(l => l.id === formData.locationId);
   }, [locations, formData.locationId]);
 
-  // PPE-024 Business Rule: Location already closed
-  const isLocationClosed = Boolean(selectedLocation?.openingBalanceClosed);
+  const isGR = formData.receiptType === 'Goods Receipt';
 
-  // Validate location constraint: already approved OB
+  // PPE-024 Business Rule: Location already closed. A Goods Receipt is never blocked by it (BD-I515).
+  const isLocationClosed = !isGR && Boolean(selectedLocation?.openingBalanceClosed);
+
+  // Validate location constraint: already approved Opening Balance (Goods Receipts are not limited)
   const locationHasApprovedBalance = useMemo(() => {
-    if (!formData.locationId || existingDoc) return false;
-    return openingBalances.some(ob => ob.locationId === formData.locationId && ob.status === 'Approved');
-  }, [formData.locationId, existingDoc, openingBalances]);
+    if (isGR || !formData.locationId || existingDoc) return false;
+    return openingBalances.some(ob => (ob.receiptType || 'Opening Balance') === 'Opening Balance' && ob.locationId === formData.locationId && ob.status === 'Approved');
+  }, [isGR, formData.locationId, existingDoc, openingBalances]);
+
+  // BD-I515: a Goods Receipt needs approval only when it holds a Risk Category III line
+  const hasCatIII = lines.some(l => ppeItems.find(p => p.id === l.ppeItemId)?.riskCategory === 'III');
+  const needsApproval = !isGR || hasCatIII;
 
   // Capacity calculation
   const totalQuantity = useMemo(() => {
@@ -110,11 +123,17 @@ export default function OpeningBalanceForm() {
     if (isLocationClosed) newErrors.locationId = 'Opening balance is closed for this location. Use a stock adjustment.';
     if (locationHasApprovedBalance) newErrors.locationId = 'An approved opening balance already exists for this location.';
     if (lines.length === 0) newErrors.lines = 'At least one line item is required';
+    if (isGR && !formData.supplier?.trim()) newErrors.supplier = 'Supplier is required for a Goods Receipt';
+    if (isGR && !formData.deliveryNote?.trim()) newErrors.deliveryNote = 'Delivery note is required for a Goods Receipt';
 
     const seenBatches = new Set<string>();
     lines.forEach((line, idx) => {
       if (!line.ppeItemId) newErrors[`line-${idx}-ppe`] = 'Item required';
       if (!line.batchNumber) newErrors[`line-${idx}-batch`] = 'Batch required';
+      // BD-I515: only new batches here. An existing batch is added to with Stock IN.
+      if (line.ppeItemId && line.batchNumber && formData.locationId && batches.some(b => b.batchNumber === line.batchNumber && b.ppeItemId === line.ppeItemId && b.locationId === formData.locationId)) {
+        newErrors[`line-${idx}-batch`] = 'This batch already exists at the location: use Stock IN';
+      }
       const lineItem = ppeItems.find(p => p.id === line.ppeItemId);
       if (lineItem?.serialTracked) {
         // PPE-057: one serial per unit, quantity = serials entered
@@ -152,7 +171,10 @@ export default function OpeningBalanceForm() {
 
     const doc: OpeningBalance = {
       id: isNew ? generateId() : formData.id!,
-      reference: formData.reference || `ADJ-OB-${new Date().getFullYear()}-${Date.now().toString().slice(-5)}`,
+      receiptType: formData.receiptType || 'Opening Balance',
+      supplier: formData.supplier,
+      deliveryNote: formData.deliveryNote,
+      reference: formData.reference || refFor(formData.receiptType || 'Opening Balance'),
       locationId: formData.locationId,
       referenceDate: formData.referenceDate,
       notes: formData.notes,
@@ -172,7 +194,10 @@ export default function OpeningBalanceForm() {
 
     const doc: OpeningBalance = {
       id: isNew ? generateId() : formData.id!,
-      reference: formData.reference || `ADJ-OB-${new Date().getFullYear()}-${Date.now().toString().slice(-5)}`,
+      receiptType: formData.receiptType || 'Opening Balance',
+      supplier: formData.supplier,
+      deliveryNote: formData.deliveryNote,
+      reference: formData.reference || refFor(formData.receiptType || 'Opening Balance'),
       locationId: formData.locationId!,
       referenceDate: formData.referenceDate!,
       notes: formData.notes,
@@ -184,7 +209,9 @@ export default function OpeningBalanceForm() {
     };
     const res = saveOpeningBalance(doc);
     if (!res.success) { addToast(res.message || 'Could not submit.', 'error'); return; }
-    addToast('Opening balance submitted for manager approval.', 'success');
+    if (res.message) addToast(res.message, 'info');
+    else if (res.applied) addToast('Goods Receipt posted: new batches created and stock increased.', 'success');
+    else addToast(isGR ? 'Goods Receipt has a Risk Category III line and waits for approval.' : 'Opening balance submitted for manager approval.', 'success');
     navigate('/stock/opening-balances');
   };
 
@@ -374,12 +401,12 @@ export default function OpeningBalanceForm() {
   return (
     <div className="space-y-6 pb-20 max-w-5xl">
       <PageHeader 
-        title={isNew ? 'Post Opening Balance for Location (PPE-024)' : `Opening Balance: ${formData.reference || formData.id}`}
-        subtitle="Initialize physical inventory count per warehouse before transactions commence"
+        title={isNew ? (isGR ? 'Record a Goods Receipt (BD-I515)' : 'Post Opening Balance for Location (PPE-024)') : `${isGR ? 'Goods Receipt' : 'Opening Balance'}: ${formData.reference || formData.id}`}
+        subtitle={isGR ? 'New batches from a supplier delivery. Approval only when a Risk Category III item is on it.' : 'Initialize physical inventory count per warehouse before transactions commence'}
         onBack={() => navigate('/stock/opening-balances')}
         actions={
           <div className="flex space-x-3 items-center">
-            {formData.locationId && !isLocationClosed && (
+            {!isGR && formData.locationId && !isLocationClosed && (
               <Button variant="secondary" size="sm" onClick={handleCloseLocationOpeningBalance}>
                 <Lock className="w-3.5 h-3.5 mr-1" /> Close Opening Balance
               </Button>
@@ -391,7 +418,7 @@ export default function OpeningBalanceForm() {
                   Save Draft
                 </Button>
                 <Button onClick={handleSubmitApproval} disabled={isLocationClosed || locationHasApprovedBalance || lines.length === 0}>
-                  Submit for Approval
+                  {needsApproval ? 'Submit for Approval' : 'Post Goods Receipt'}
                 </Button>
               </>
             )}
@@ -459,6 +486,48 @@ export default function OpeningBalanceForm() {
       {/* Header Info */}
       <div className="bg-surface border border-border rounded-lg shadow-sm p-6 space-y-4">
         <div className="grid grid-cols-1 md:grid-cols-3 gap-6">
+          <div>
+            <label className="block text-xs font-bold uppercase tracking-wider text-body mb-1">Receipt Type *</label>
+            <Select
+              value={formData.receiptType || 'Opening Balance'}
+              onChange={(e) => {
+                const t = e.target.value as ReceiptType;
+                setFormData({ ...formData, receiptType: t, reference: refFor(t) });
+              }}
+              disabled={isReadOnly || !isNew}
+            >
+              <option value="Opening Balance">Opening Balance (go-live count)</option>
+              <option value="Goods Receipt">Goods Receipt (new delivery)</option>
+            </Select>
+          </div>
+
+          {isGR && (
+            <>
+              <div>
+                <label className="block text-xs font-bold uppercase tracking-wider text-body mb-1">Supplier *</label>
+                <Input
+                  value={formData.supplier || ''}
+                  onChange={(e) => setFormData({ ...formData, supplier: e.target.value })}
+                  disabled={isReadOnly}
+                  placeholder="ABC Safety"
+                  className={errors.supplier ? 'border-red-500' : ''}
+                />
+                {errors.supplier && <p className="text-xs text-red-500 mt-1">{errors.supplier}</p>}
+              </div>
+              <div>
+                <label className="block text-xs font-bold uppercase tracking-wider text-body mb-1">Delivery Note *</label>
+                <Input
+                  value={formData.deliveryNote || ''}
+                  onChange={(e) => setFormData({ ...formData, deliveryNote: e.target.value })}
+                  disabled={isReadOnly}
+                  placeholder="DN-4471"
+                  className={errors.deliveryNote ? 'border-red-500 font-mono' : 'font-mono'}
+                />
+                {errors.deliveryNote && <p className="text-xs text-red-500 mt-1">{errors.deliveryNote}</p>}
+              </div>
+            </>
+          )}
+
           <div>
             <label className="block text-xs font-bold uppercase tracking-wider text-body mb-1">Location *</label>
             <Select

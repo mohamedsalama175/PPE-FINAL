@@ -5,12 +5,16 @@ import {
   JobPosition, Location, Attribute, ItemGroup, PPEItem, Kit, Employee, 
   StockBalance, StockMovement, StockAdjustment, Issuance, IssuanceReturn, 
   ScrapEntry, ModuleSettings, BaseEntity, OpeningBalance, Batch, AuditLog, LoanLineItem,
-  UnitOfMeasure, SerialUnit, SerialEvent, SerialStatus
+  UnitOfMeasure, SerialUnit, SerialEvent, SerialStatus, AppNotification
 } from '../types';
 import { addDays, addMonths, addYears } from 'date-fns';
 import { seedDefaultUnits, SystemFlags } from './migrations';
 import { registerSerialUnits, moveSerialUnits, MoveParams } from './serialEngine';
 import { SerialEntryError, validateSerialEntry } from '../lib/serials';
+import {
+  ReturnCondition, applyReturnStock, findSiteLocation, isScrapLoc, isUsedLoc, missingSiteLocationMessage,
+  remainingLifespanDays, replacementDateFromRemaining,
+} from './stockRouting';
 
 export interface InUseCheckResult {
   inUse: boolean;
@@ -18,6 +22,36 @@ export interface InUseCheckResult {
 }
 
 export type ActionResult = { success: boolean; message?: string };
+
+/** BD-I467: return the old item and issue the new one in one transaction. */
+export interface ReplaceInput {
+  issuanceId: string; // the active issuance being replaced
+  condition: ReturnCondition; // Good -> Used (Reused); Damaged / Worn Out -> scrapped; Lost -> closed, no movement
+  physicalReceiptConfirmed?: boolean; // Damaged / Worn Out need it
+  serialIds?: string[]; // a tracked old item: the units handed back (default: all still held)
+}
+
+/** BD-I468: one line of a kit issue. A line belongs to one kit; the same item may appear under two kits. */
+export interface KitLineInput {
+  lineId: string;
+  kitId: string;
+  ppeItemId: string;
+  qty: number;
+  variantKey?: string;
+  serialIds?: string[];
+  held?: 'skip' | 'replace'; // the employee still holds this item
+  replaceIssuanceId?: string; // with `replace`: which held issuance it replaces
+  replaceCondition?: ReturnCondition;
+  physicalReceiptConfirmed?: boolean;
+  replaceSerialIds?: string[];
+}
+
+export interface KitNotIssued {
+  lineId?: string;
+  kitId: string;
+  ppeItemId: string;
+  reason: string;
+}
 
 /** G2: Admin override reason must be at least this long (PPE-002). */
 export const OVERRIDE_REASON_MIN = 10;
@@ -59,7 +93,15 @@ export interface AppState {
   units: UnitOfMeasure[];
   serialUnits: SerialUnit[];
   serialEvents: SerialEvent[];
+  notifications: AppNotification[];
+  /** Low-stock pairs (item|location) already notified: one message per downward crossing (BD-I466). */
+  lowStockFlags: Record<string, true>;
   systemFlags: SystemFlags;
+
+  // In-app notifications (BD-I466, BD-I473, BD-I470): they replace email and the nightly job, which need a backend.
+  runNotificationChecks: () => { created: number };
+  notificationsFor: (user?: Employee) => AppNotification[];
+  markNotificationsRead: (ids: string[]) => void;
 
   // Units of Measure (Epic 11)
   unitUsage: (unitId: string) => { itemIds: string[]; itemCount: number; trashedItemCount: number };
@@ -96,14 +138,15 @@ export interface AppState {
   purgeEligibleTrash: () => { purgedCount: number };
 
   // Stock & Opening Balance
-  saveOpeningBalance: (ob: OpeningBalance) => ActionResult;
+  /** `applied` is true when a Goods Receipt without a Risk Category III line was posted straight away. */
+  saveOpeningBalance: (ob: OpeningBalance) => ActionResult & { applied?: boolean };
   approveOpeningBalance: (id: string, approverId: string) => ActionResult;
   rejectOpeningBalance: (id: string, reason: string) => void;
   closeOpeningBalance: (locationId: string, byId: string) => void;
 
   // Stock Adjustments & Movements
   adjustStock: (adjustment: any) => { success: boolean; message?: string; id?: string };
-  reviewAdjustment: (id: string, status: 'approved' | 'rejected', reviewerId: string) => ActionResult;
+  reviewAdjustment: (id: string, status: 'approved' | 'rejected', reviewerId: string, reason?: string) => ActionResult;
   transferStock: (ppeItemId: string, fromLocationId: string, toLocationId: string, batchNumber: string, quantity: number, byId: string, serialIds?: string[]) => ActionResult;
   
   // G9 Quarantine Management
@@ -113,42 +156,44 @@ export interface AppState {
   // Issuances & Kits
   calculateLifespanDate: (item: PPEItem, startDate?: Date) => string;
   validateGenderMatch: (employeeId: string, ppeItemId: string, variantValueId?: string) => { valid: boolean; reason?: string };
-  issueItem: (issuance: Omit<Issuance, 'id' | 'status'>) => { success: boolean; id: string; message?: string };
+  activeHoldings: (employeeId: string, ppeItemId: string) => Issuance[];
+  issueItem: (issuance: Omit<Issuance, 'id' | 'status'> & { replace?: ReplaceInput }) => { success: boolean; id: string; message?: string };
   issueKit: (data: {
     employeeId: string;
-    kitId: string;
+    kitId?: string; // single-kit shortcut: expands to that kit's lines x quantity
     locationId: string;
     quantity: number;
     itemVariants?: Record<string, string>;
     selectedItemIds?: string[];
     itemSerials?: Record<string, string[]>; // PPE-058: serial unit ids per tracked kit item
+    lines?: KitLineInput[]; // BD-I468: explicit lines of one or more kits (overrides kitId)
     storeKeeperSignature?: string;
     receiverSignature?: string;
     issuedBy: string;
-  }) => { success: boolean; issuanceIds: string[]; message?: string };
+  }) => { success: boolean; issuanceIds: string[]; notIssued: KitNotIssued[]; groupId: string; message?: string };
 
-  // Loans (PPE-036, PPE-037, PPE-041)
+  // Loans (PPE-036, PPE-037, PPE-041, BD-I470, BD-I471)
   issueLoan: (data: {
     holderName: string;
     holderType: string;
     companyName?: string;
     contactNumber?: string;
+    nationalId?: string;
     hostEmployeeId?: string;
     locationId: string;
     expectedReturnDate: string;
-    items: { ppeItemId: string; quantity: number; batchNumber?: string; serialIds?: string[] }[];
+    items: { ppeItemId: string; quantity: number; batchNumber?: string; serialIds?: string[]; locationId?: string }[]; // line location defaults to the loan location (BD-I470)
     storeKeeperSignature?: string;
     receiverSignature?: string;
     issuedBy: string;
   }) => { success: boolean; reference: string; id?: string; message?: string };
   returnLoan: (data: {
     loanId: string;
-    returnedLines: { lineId: string; quantity: number; condition: 'good' | 'damaged' | 'worn_out' | 'lost'; serialIds?: string[] }[];
+    returnedLines: { lineId: string; quantity: number; condition: ReturnCondition; serialIds?: string[] }[];
     storeKeeperSignature?: string;
     receiverSignature?: string;
     returnedBy: string;
   }) => { success: boolean; message?: string };
-  returnLoanLine: (issuanceId: string, lineId: string, condition: 'good' | 'damaged' | 'worn_out' | 'lost', returnedBy: string) => void;
 
   // Returns & Scrap
   returnItem: (
@@ -193,6 +238,33 @@ function validateOpeningBalanceSerials(state: AppState, ob: OpeningBalance): str
   return null;
 }
 
+/**
+ * BD-I515: Opening Balance and Goods Receipt create NEW batches only. A batch that already exists for the item at the location
+ * is added to with Stock IN (BD-I516). A Goods Receipt also needs its supplier and delivery note.
+ */
+function validateNewBatches(state: AppState, ob: OpeningBalance): string | null {
+  if (ob.receiptType === 'Goods Receipt' && (!ob.supplier?.trim() || !ob.deliveryNote?.trim())) {
+    return 'Supplier and Delivery Note are required for a Goods Receipt.';
+  }
+  const seen = new Set<string>();
+  for (const line of ob.lines) {
+    const item = state.ppeItems.find(p => p.id === line.ppeItemId);
+    const key = `${line.ppeItemId}|${line.variantKey || ''}|${line.batchNumber}`;
+    if (seen.has(key)) return `${item?.itemCode || 'Item'}: batch ${line.batchNumber} appears twice on this document.`;
+    seen.add(key);
+    if (state.batches.some(b => b.batchNumber === line.batchNumber && b.ppeItemId === line.ppeItemId && b.locationId === ob.locationId)) {
+      return `${item?.itemCode || 'Item'}: batch ${line.batchNumber} already exists at this location. Use Stock IN to add to an existing batch (BD-I516).`;
+    }
+  }
+  return null;
+}
+
+/** An Opening Balance always needs Admin approval. A Goods Receipt needs it only when it holds a Risk Category III line. */
+function receiptNeedsApproval(state: AppState, ob: OpeningBalance): boolean {
+  if (ob.receiptType !== 'Goods Receipt') return true;
+  return ob.lines.some(l => state.ppeItems.find(p => p.id === l.ppeItemId)?.riskCategory === 'III');
+}
+
 /** Decrease batch availability by one per serial, grouped by the serial's batch. */
 function deductSerialBatches(batches: Batch[], units: SerialUnit[], locationId: string): Batch[] {
   const next = [...batches];
@@ -213,6 +285,18 @@ function deductSerialBatches(batches: Batch[], units: SerialUnit[], locationId: 
  * damage / disposal reason means Scrapped; any other reason means Written off.
  */
 function stockOutMove(adjustment: any, ppeItemId: string, serialIds: string[]): MoveParams {
+  // BD-I517 Disposed: units already Scrapped at a Scrap location leave for good.
+  if (adjustment.reasonCategory === 'Disposed') {
+    return {
+      ppeItemId, serialIds,
+      expect: { status: 'Scrapped', locationId: adjustment.locationId },
+      to: { status: 'Written off' },
+      eventTypes: ['Write off'],
+      userId: adjustment.submittedBy,
+      reference: adjustment.reference,
+      note: `Disposed: ${adjustment.reason}`,
+    };
+  }
   const scrapped = !!adjustment.destinationLocationId || SCRAP_REASONS.includes(adjustment.reasonCategory);
   return {
     ppeItemId,
@@ -234,13 +318,179 @@ function serialReturnTarget(
   condition: 'good' | 'damaged' | 'worn_out' | 'lost',
   usedLocationId: string,
   scrapLocationId: string,
-  physicallyReceived = true
+  physicallyReceived = true,
+  remainingDays?: number
 ): { to: MoveParams['to']; extraEvents: MoveParams['eventTypes'] } {
-  if (condition === 'good') return { to: { status: 'In Stock', locationId: usedLocationId }, extraEvents: [] };
+  // Good: the same unit comes back In Stock at the Used location and keeps the life it had left (BD-I472).
+  if (condition === 'good') return { to: { status: 'In Stock', locationId: usedLocationId, remainingLifespanDays: remainingDays }, extraEvents: [] };
   if ((condition === 'damaged' || condition === 'worn_out') && physicallyReceived) {
     return { to: { status: 'Scrapped', locationId: scrapLocationId }, extraEvents: ['Scrap'] };
   }
   return { to: { status: 'Written off' }, extraEvents: ['Write off'] };
+}
+
+/**
+ * BD-I518: a physical count of an existing batch. It always waits for approval, whatever the Risk Category.
+ * System quantity is the batch on hand (available + quarantined) when the count is entered.
+ */
+function submitStockCount(
+  get: () => AppState,
+  set: (partial: Partial<AppState> | ((s: AppState) => Partial<AppState>)) => void,
+  adj: any
+): { success: boolean; message?: string; id?: string } {
+  const state = get();
+  const fail = (message: string) => ({ success: false, message });
+  const loc = state.locations.find(l => l.id === adj.locationId);
+  if (!loc || isScrapLoc(loc)) return fail('Pick one of your New or Used locations (not Scrap).');
+  const item = state.ppeItems.find(p => p.id === adj.ppeItemId);
+  const batch = state.batches.find(b => b.batchNumber === adj.batchNumber && b.ppeItemId === adj.ppeItemId && b.locationId === adj.locationId);
+  if (!item || !batch) return fail('A count adjusts an existing batch at the location.');
+  const systemQty = batch.availableQty + (batch.quarantinedQty || 0);
+  const counted = Number(adj.countedQty);
+  if (!Number.isInteger(counted) || counted < 0) return fail('Counted quantity must be zero or more.');
+  const delta = counted - systemQty;
+  if (delta === 0) return fail('Counted equals System: nothing to adjust.');
+  if ((adj.reason || '').trim().length < 10) return fail('Reason detail must be at least 10 characters.');
+
+  let extra: Record<string, unknown> = {};
+  if (item.serialTracked) {
+    // Pick the exact serials to add or remove (BD-I513).
+    if (delta > 0) {
+      const serials: string[] = adj.serialNumbers || [];
+      if (serials.length !== delta) return fail(`${item.itemCode}: enter ${delta} new serial number(s), one per unit.`);
+      const errs = state.validateNewSerials(item.id, serials);
+      if (errs.length > 0) return fail(errs[0].message);
+      extra = { serialNumbers: serials };
+    } else {
+      const ids: string[] = adj.serialIds || [];
+      if (ids.length !== -delta) return fail(`${item.itemCode}: pick ${-delta} serial number(s) to remove.`);
+      for (const sid of ids) {
+        const u = state.serialUnits.find(s => s.id === sid);
+        if (!u || u.ppeItemId !== item.id || u.status !== 'In Stock' || u.locationId !== loc.id) return fail(`${u?.serial || sid} is not In Stock at this location.`);
+      }
+      extra = { serialIds: ids };
+    }
+  }
+
+  const id = generateId();
+  const record: StockAdjustment = {
+    ...adj, ...extra, id, type: 'COUNT', status: 'pending', reasonCategory: 'Stock Count',
+    systemQty, countedQty: counted, quantityDelta: delta, unitCost: batch.costPerUnit, createdAt: new Date().toISOString(),
+  };
+  set(s => ({ stockAdjustments: [record, ...s.stockAdjustments] }));
+  get().recordAudit({
+    action: 'STOCK_COUNT_SUBMITTED', objectType: 'StockAdjustment', objectReference: record.reference,
+    after: record, performedBy: adj.submittedBy, reason: adj.reason,
+  });
+  return { success: true, id };
+}
+
+/** Approve or reject a pending count (BD-I518). Approval sets the batch to the counted quantity and stores the variance. */
+function reviewStockCount(
+  get: () => AppState,
+  set: (partial: Partial<AppState> | ((s: AppState) => Partial<AppState>)) => void,
+  adj: StockAdjustment, status: 'approved' | 'rejected', reviewerId: string, reason?: string
+): ActionResult {
+  const state = get();
+  const now = new Date().toISOString();
+  const mark = (s: AppState) => s.stockAdjustments.map(a => a.id === adj.id ? { ...a, status, reviewedBy: reviewerId, reviewedAt: now, reviewReason: reason } : a);
+
+  if (status === 'rejected') {
+    if ((reason || '').trim().length < 10) return { success: false, message: 'Give a reason of at least 10 characters to reject a count.' };
+    set(s => ({ stockAdjustments: mark(s) }));
+    get().recordAudit({ action: 'STOCK_COUNT_REJECTED', objectType: 'StockAdjustment', objectReference: adj.reference, performedBy: reviewerId, reason });
+    return { success: true };
+  }
+
+  const item = state.ppeItems.find(p => p.id === adj.ppeItemId);
+  const bIdx = state.batches.findIndex(b => b.batchNumber === adj.batchNumber && b.ppeItemId === adj.ppeItemId && b.locationId === adj.locationId);
+  if (!item || bIdx < 0) return { success: false, message: 'The batch no longer exists. Reject this count and submit a new one.' };
+  const batch = state.batches[bIdx];
+  if (batch.availableQty + (batch.quarantinedQty || 0) !== adj.systemQty) {
+    return { success: false, message: 'Stock moved while this count was pending. Re-count required: reject it and submit a new count.' };
+  }
+  const delta = adj.quantityDelta;
+
+  let serialUnits = state.serialUnits;
+  let serialEvents = state.serialEvents;
+  if (item.serialTracked) {
+    if (delta > 0) {
+      const res = registerSerialUnits(serialUnits, serialEvents, {
+        ppeItemId: item.id, serials: adj.serialNumbers || [], locationId: adj.locationId, batchNumber: adj.batchNumber, userId: reviewerId, reference: adj.reference,
+      }, state.describeSerialLocation);
+      if (!res.ok) return { success: false, message: res.errors[0].message };
+      serialUnits = res.serialUnits; serialEvents = res.serialEvents;
+    } else {
+      const res = moveSerialUnits(serialUnits, serialEvents, {
+        ppeItemId: item.id, serialIds: adj.serialIds || [], expect: { status: 'In Stock', locationId: adj.locationId },
+        to: { status: 'Written off' }, eventTypes: ['Write off'], userId: reviewerId, reference: adj.reference, note: `Count variance: ${adj.reason}`,
+      }, state.describeSerialLocation);
+      if (!res.ok) return { success: false, message: res.message };
+      serialUnits = res.serialUnits; serialEvents = res.serialEvents;
+    }
+  }
+
+  const batches = [...state.batches];
+  const newAvail = Math.max(0, batch.availableQty + delta);
+  batches[bIdx] = { ...batch, availableQty: newAvail, quantity: delta > 0 ? batch.quantity + delta : batch.quantity, status: newAvail <= 0 && !(batch.quarantinedQty) ? 'Depleted' : 'Active' };
+  set(s => ({
+    stockAdjustments: mark(s),
+    batches,
+    stockBalances: bumpBalance(s.stockBalances, adj.ppeItemId, adj.locationId, delta),
+    stockMovements: [...s.stockMovements, {
+      id: generateId(), type: 'adjustment', ppeItemId: adj.ppeItemId, locationId: adj.locationId, quantity: delta,
+      reason: `Count variance: ${adj.reason}`, reference: adj.reference, approvedBy: reviewerId, createdBy: adj.submittedBy, createdAt: now,
+    }],
+    serialUnits, serialEvents,
+  }));
+  get().recordAudit({
+    action: 'STOCK_COUNT_APPROVED', objectType: 'StockAdjustment', objectReference: adj.reference,
+    details: `Batch ${adj.batchNumber}: system ${adj.systemQty}, counted ${adj.countedQty}, variance ${delta}`, performedBy: reviewerId,
+  });
+  return { success: true };
+}
+
+/** Collections a multi-step operation changes, so it can be undone as one transaction. */
+const SNAPSHOT_KEYS = [
+  'stockBalances', 'batches', 'stockMovements', 'scrapEntries', 'issuances', 'issuanceReturns',
+  'serialUnits', 'serialEvents', 'auditLogs', 'stockAdjustments', 'openingBalances', 'notifications',
+] as const;
+export type StoreSnapshot = Pick<AppState, typeof SNAPSHOT_KEYS[number]>;
+function takeSnapshot(state: AppState): StoreSnapshot {
+  const snap: Record<string, unknown> = {};
+  for (const k of SNAPSHOT_KEYS) snap[k] = state[k];
+  return snap as unknown as StoreSnapshot;
+}
+
+/**
+ * Checks a new issue before anything changes (BD-I467, BD-I468): active item, stock at the location, the chosen batch.
+ * Returns the reason it is blocked, or null. A serial-tracked item is checked by its serials instead.
+ */
+function validateIssue(state: AppState, data: Pick<Issuance, 'employeeId' | 'ppeItemId' | 'locationId' | 'quantity' | 'batchNumber' | 'variantKey'>): string | null {
+  if (!data.ppeItemId) return null;
+  const item = state.ppeItems.find(p => p.id === data.ppeItemId);
+  if (!item || !item.active || item.deletedAt) return 'This item is inactive or removed and cannot be issued.';
+  if (data.employeeId) {
+    const gender = state.validateGenderMatch(data.employeeId, item.id, data.variantKey);
+    if (!gender.valid) return gender.reason || 'Gender mismatch.';
+  }
+  if (item.serialTracked) return null;
+  if (!(data.quantity > 0)) return 'Quantity must be above zero.';
+  const bal = state.stockBalances.find(b => b.ppeItemId === item.id && b.locationId === data.locationId);
+  const avail = bal ? Math.max(0, bal.quantityOnHand - (bal.quarantinedOnHand || 0)) : 0;
+  if (avail < data.quantity) return `Insufficient available stock (Available: ${avail}, Requested: ${data.quantity}).`;
+  if (data.batchNumber) {
+    const batch = state.batches.find(b => b.batchNumber === data.batchNumber && b.ppeItemId === item.id && b.locationId === data.locationId);
+    if (batch && batch.availableQty < data.quantity) return `Batch ${batch.batchNumber} has only ${batch.availableQty} available.`;
+  }
+  return null;
+}
+
+/** Days of life a loaned line still has: only reused stock carries a partial lifespan. */
+function loanLineRemaining(line: LoanLineItem, batches: Batch[], locationId: string): number | undefined {
+  if (!line.batchNumber) return undefined;
+  const b = batches.find(x => x.batchNumber === line.batchNumber && x.ppeItemId === line.ppeItemId && x.locationId === locationId);
+  return b?.isReused ? b.remainingLifespanDays : undefined;
 }
 
 /** Add (or subtract) quantity on a stock balance row, creating it when needed. */
@@ -280,6 +530,8 @@ export const usePPEStore = create<AppState>((set, get) => ({
   units: initialUnitSeed.units,
   serialUnits: mockData.mockSerialUnits,
   serialEvents: mockData.mockSerialEvents,
+  notifications: [],
+  lowStockFlags: {},
   systemFlags: initialUnitSeed.flags,
 
   // ---------------------------------------------------------------------------
@@ -839,7 +1091,7 @@ export const usePPEStore = create<AppState>((set, get) => ({
     });
     ob = { ...ob, lines };
     if (ob.status !== 'Draft') {
-      const err = validateOpeningBalanceSerials(state0, ob);
+      const err = validateOpeningBalanceSerials(state0, ob) || validateNewBatches(state0, ob);
       if (err) return { success: false, message: err };
     }
     set((state) => {
@@ -852,12 +1104,20 @@ export const usePPEStore = create<AppState>((set, get) => ({
       return { openingBalances: [...state.openingBalances, ob] };
     });
     get().recordAudit({
-      action: 'SAVE_OPENING_BALANCE',
+      action: ob.receiptType === 'Goods Receipt' ? 'SAVE_GOODS_RECEIPT' : 'SAVE_OPENING_BALANCE',
       objectType: 'OpeningBalance',
       objectReference: ob.id,
       after: ob
     });
-    return { success: true };
+
+    // BD-I515: a Goods Receipt needs approval only for Risk Category III lines. Everything else applies directly.
+    if (ob.status === 'Pending Approval' && !receiptNeedsApproval(get(), ob)) {
+      const applied = get().approveOpeningBalance(ob.id, ob.preparedBy);
+      return applied.success
+        ? { success: true, applied: true }
+        : { success: true, applied: false, message: `Saved as Pending Approval: ${applied.message}` };
+    }
+    return { success: true, applied: false };
   },
 
   approveOpeningBalance: (id, approverId) => {
@@ -865,15 +1125,19 @@ export const usePPEStore = create<AppState>((set, get) => ({
     const ob = state.openingBalances.find(o => o.id === id);
     if (!ob || ob.status !== 'Pending Approval') return { success: false, message: 'Opening balance document not found or not pending approval.' };
 
+    const isReceipt = ob.receiptType === 'Goods Receipt';
     const loc = state.locations.find(l => l.id === ob.locationId);
-    if (loc?.openingBalanceClosed) {
-      return { success: false, message: 'Opening balance is closed for this location. Use a stock adjustment (PPE-024).' };
+    // The Opening Balance lock never stops a Goods Receipt: those stay open at any time (BD-I515).
+    if (!isReceipt && loc?.openingBalanceClosed) {
+      return { success: false, message: 'Opening balance is closed for this location. Use a Goods Receipt or a stock adjustment (PPE-024).' };
     }
     if (loc?.stockCondition === 'Scrap' || loc?.locationType === 'Scrap') {
       return { success: false, message: 'Scrap location cannot have opening balance. Scrap stock comes only from returns and Stock OUT (PPE-024).' };
     }
+    const batchErr = validateNewBatches(state, ob);
+    if (batchErr) return { success: false, message: batchErr };
 
-    const ref = ob.reference || `ADJ-OB-${new Date().getFullYear()}-${Date.now().toString().slice(-5)}`;
+    const ref = ob.reference || `ADJ-${isReceipt ? 'GR' : 'OB'}-${new Date().getFullYear()}-${Date.now().toString().slice(-5)}`;
 
     // PPE-057: register one In Stock unit per serial for tracked lines. All lines or nothing.
     const serialErr = validateOpeningBalanceSerials(state, ob);
@@ -940,9 +1204,10 @@ export const usePPEStore = create<AppState>((set, get) => ({
     set({ openingBalances: newObs, batches: [...state.batches, ...newBatches], stockBalances: newBalances, serialUnits, serialEvents });
 
     get().recordAudit({
-      action: 'APPROVE_OPENING_BALANCE',
+      action: isReceipt ? 'APPROVE_GOODS_RECEIPT' : 'APPROVE_OPENING_BALANCE',
       objectType: 'OpeningBalance',
       objectReference: ref,
+      details: isReceipt ? `Goods Receipt from ${ob.supplier || '-'} (${ob.deliveryNote || '-'}): ${ob.lines.length} new batch(es)` : undefined,
       performedBy: approverId
     });
 
@@ -985,8 +1250,47 @@ export const usePPEStore = create<AppState>((set, get) => ({
   adjustStock: (adjustment) => {
     const state = get();
     const loc = state.locations.find(l => l.id === adjustment.locationId);
+    const fail = (message: string) => ({ success: false, message });
     if (adjustment.type === 'IN' && (loc?.stockCondition === 'Scrap' || loc?.locationType === 'Scrap')) {
       return { success: false, message: 'Scrap stock comes only from returns and Stock OUT (Rule G6).' };
+    }
+
+    // BD-I518: a physical count never applies directly, it waits for approval.
+    if (adjustment.type === 'COUNT') return submitStockCount(get, set, adjustment);
+
+    // BD-I516: Stock IN adds to a batch that already exists at the location. New batches come from a Goods Receipt.
+    if (adjustment.type === 'IN') {
+      const exists = state.batches.some(b => b.batchNumber === adjustment.batchNumber && b.ppeItemId === adjustment.ppeItemId && b.locationId === adjustment.locationId);
+      if (!exists) return fail('This batch does not exist at the location. New batches come only from a Goods Receipt or an Opening Balance (BD-I515).');
+    }
+
+    // BD-I517: every Stock OUT reason has its own stock effect.
+    if (adjustment.type === 'OUT') {
+      const reason: string = adjustment.reasonCategory;
+      const fromScrap = isScrapLoc(loc);
+      if (reason === 'Disposed') {
+        if (!fromScrap) return fail('Disposed is recorded only from a Scrap location (physical disposal).');
+        adjustment = { ...adjustment, destinationLocationId: undefined };
+      } else if (reason === 'Damaged in Store' || reason === 'Expired') {
+        if (fromScrap) return fail('Stock in a Scrap location is already scrapped. Use Disposed to remove it for good.');
+        if (!adjustment.destinationLocationId) {
+          const scrapLoc = findSiteLocation(state.locations, adjustment.locationId, 'Scrap');
+          if (!scrapLoc) return fail(missingSiteLocationMessage('Scrap', loc));
+          adjustment = { ...adjustment, destinationLocationId: scrapLoc.id };
+        }
+      } else if (reason === 'Lost or Stolen' || reason === 'Stolen' || reason === 'Written Off') {
+        adjustment = { ...adjustment, destinationLocationId: undefined }; // gone: no Scrap movement
+      }
+      // Quantity can never be above what is available.
+      const outItem = state.ppeItems.find(p => p.id === adjustment.ppeItemId);
+      if (!outItem?.serialTracked) {
+        const qty = Math.abs(adjustment.quantityDelta);
+        const bal = state.stockBalances.find(b => b.ppeItemId === adjustment.ppeItemId && b.locationId === adjustment.locationId);
+        const avail = bal ? Math.max(0, bal.quantityOnHand - (reason === 'Disposed' ? 0 : (bal.quarantinedOnHand || 0))) : 0;
+        if (reason !== 'Quarantined' && qty > avail) return fail(`Quantity above Available (Available: ${avail}, Requested: ${qty}).`);
+        const batch = state.batches.find(b => b.batchNumber === adjustment.batchNumber && b.ppeItemId === adjustment.ppeItemId && b.locationId === adjustment.locationId);
+        if (batch && qty > batch.availableQty && reason !== 'Disposed') return fail(`Batch ${batch.batchNumber} has only ${batch.availableQty} available.`);
+      }
     }
 
     const status = adjustment.status || 'applied';
@@ -1179,11 +1483,12 @@ export const usePPEStore = create<AppState>((set, get) => ({
     return { success: true, id: adjId };
   },
 
-  reviewAdjustment: (id, status, reviewerId) => {
+  reviewAdjustment: (id, status, reviewerId, reason) => {
     const state = get();
     const adj = state.stockAdjustments.find(a => a.id === id);
     if (!adj) return { success: false, message: 'Adjustment not found.' };
     if (adj.status !== 'pending') return { success: false, message: 'Adjustment is not pending approval.' };
+    if (adj.type === 'COUNT') return reviewStockCount(get, set, adj, status, reviewerId, reason);
 
     let newBalances = [...state.stockBalances];
     let newBatches = [...state.batches];
@@ -1330,9 +1635,10 @@ export const usePPEStore = create<AppState>((set, get) => ({
       .filter(b => b.locationId === toLocationId)
       .reduce((sum, b) => sum + b.quantityOnHand, 0);
 
-    if (toLoc.capacityUnits && (destTotalOnHand + quantity > toLoc.capacityUnits)) {
-      return { success: false, message: `Transfer exceeds destination capacity (${destTotalOnHand + quantity} / ${toLoc.capacityUnits} units).` };
-    }
+    // BD-I464: going over the destination capacity is a warning, never a block.
+    const capacityWarning = toLoc.capacityUnits && (destTotalOnHand + quantity > toLoc.capacityUnits)
+      ? `Destination capacity exceeded (${destTotalOnHand + quantity} / ${toLoc.capacityUnits} units).`
+      : undefined;
 
     const sourceBatch = state.batches.find(b => b.batchNumber === batchNumber && b.ppeItemId === ppeItemId && b.locationId === fromLocationId);
     if (!sourceBatch || sourceBatch.availableQty < quantity) {
@@ -1415,13 +1721,13 @@ export const usePPEStore = create<AppState>((set, get) => ({
       action: 'STOCK_TRANSFER',
       objectType: 'Transfer',
       objectReference: ref,
-      details: `Transferred ${quantity} units from ${fromLoc.name} to ${toLoc.name}` +
+      details: `Transferred ${quantity} units from ${fromLoc.name} (${fromLoc.stockCondition}) to ${toLoc.name} (${toLoc.stockCondition})` + (capacityWarning ? `. Warning: ${capacityWarning}` : '') +
         (serialMove && serialMove.ok ? ` (serials: ${serialMove.moved.map(u => u.serial).join(', ')})` : ''),
       after: serialMove && serialMove.ok ? { serials: serialMove.moved.map(u => u.serial) } : undefined,
       performedBy: byId
     });
 
-    return { success: true };
+    return capacityWarning ? { success: true, message: capacityWarning } : { success: true };
   },
 
   // G9 Quarantine Management
@@ -1518,15 +1824,140 @@ export const usePPEStore = create<AppState>((set, get) => ({
     return { valid: true };
   },
 
-  // Single Item Issuance
-  issueItem: (issuanceData) => {
+  runNotificationChecks: () => {
+    const s = get();
+    const now = new Date();
+    const out: AppNotification[] = [];
+    const flags = { ...s.lowStockFlags };
+    const make = (n: Omit<AppNotification, 'id' | 'createdAt' | 'read'>): AppNotification => ({ ...n, id: generateId(), createdAt: now.toISOString(), read: false });
+
+    // BD-I466: once when Available drops below the Reorder Level at a location, again only after it recovered.
+    for (const b of s.stockBalances) {
+      const loc = s.locations.find(l => l.id === b.locationId);
+      const item = s.ppeItems.find(p => p.id === b.ppeItemId);
+      if (!loc || !item || !item.active || item.deletedAt || isScrapLoc(loc)) continue;
+      const key = `low:${b.ppeItemId}:${b.locationId}`;
+      const level = item.locationReorderLevels?.find(r => r.locationId === b.locationId)?.reorderLevel ?? item.reorderLevel;
+      const available = b.quantityOnHand - (b.quarantinedOnHand || 0);
+      if (!(level > 0) || available >= level) { delete flags[key]; continue; }
+      if (!flags[key]) {
+        flags[key] = true;
+        out.push(make({ type: 'low_stock', title: 'Low stock', message: `${item.name} (${item.itemCode}) at ${loc.name}: Available ${available} is below the reorder level ${level}.`, locationId: loc.id, dedupeKey: `low:${b.ppeItemId}:${b.locationId}:${now.getTime()}` }));
+      }
+    }
+
+    // BD-I473: one reminder per issued item, once it is within the lead time (or overdue).
+    const settings = s.moduleSettings;
+    const reminded = new Map<string, string>();
+    for (const iss of s.issuances) {
+      if (iss.isLoan || iss.reminderSentAt || !iss.expectedReplacementDate || (iss.status !== 'issued' && iss.status !== 'partially_returned')) continue;
+      const emp = s.employees.find(e => e.id === iss.employeeId);
+      if (!emp || emp.status === 'Terminated' || emp.status === 'Transferred' || !emp.active) continue;
+      const item = s.ppeItems.find(p => p.id === iss.ppeItemId);
+      const loc = s.locations.find(l => l.id === iss.locationId);
+      let lead = settings.generalLeadTimeDays || 30;
+      const byCategory = item && settings.categoryOverrides?.find(o => o.riskCategory === item.riskCategory);
+      if (byCategory) lead = byCategory.leadTimeDays;
+      const bySite = loc?.site && settings.siteLeadTimes?.find(x => x.site === loc.site);
+      if (bySite) lead = bySite.leadTimeDays;
+      const days = Math.ceil((new Date(iss.expectedReplacementDate).getTime() - now.getTime()) / 86400000);
+      if (days > lead) continue;
+      const what = `${item?.name || 'PPE'} (${days < 0 ? `overdue by ${-days} day(s)` : `due in ${days} day(s)`})`;
+      out.push(make({ type: 'replacement_due', title: 'Replacement due', message: `Replacement for ${emp.name}: ${what}.`, locationId: iss.locationId, dedupeKey: `due:${iss.id}:officer` }));
+      out.push(make({ type: 'replacement_due', title: 'Your PPE is due for replacement', message: `Your ${what}. Visit the store.`, userId: emp.id, dedupeKey: `due:${iss.id}:employee` }));
+      reminded.set(iss.id, now.toISOString());
+      // Email needs a backend. The failure for a missing address is logged so the officer still knows (BD-I473).
+      get().recordAudit({
+        action: emp.email ? 'REMINDER_EMAIL_NOT_SENT' : 'REMINDER_EMAIL_FAILED',
+        objectType: 'Issuance', objectReference: iss.reference || iss.id,
+        details: emp.email ? 'In-app reminders created. Email needs the backend service.' : `Employee ${emp.employeeCode} has no email on file. The officer was still notified in-app.`,
+        performedBy: 'system',
+      });
+    }
+
+    // BD-I470: loan past its return date: remind the Store Keeper (with the recipient phone) and the host.
+    const known = new Set(s.notifications.map(n => n.dedupeKey));
+    for (const loan of s.issuances) {
+      if (!loan.isLoan || loan.status !== 'issued' || !loan.expectedReturnDate || new Date(loan.expectedReturnDate) >= now) continue;
+      if (known.has(`loan:${loan.id}:officer`)) continue;
+      out.push(make({ type: 'loan_overdue', title: 'Loan overdue', message: `Loan ${loan.reference}: ${loan.holderName} (${loan.companyName || loan.holderType || ''}) did not return on time. Call ${loan.contactNumber || 'no phone on file'}.`, locationId: loan.locationId, dedupeKey: `loan:${loan.id}:officer` }));
+      if (loan.hostEmployeeId) out.push(make({ type: 'loan_overdue', title: 'Your visitor has an overdue loan', message: `Loan ${loan.reference} to ${loan.holderName} is overdue.`, userId: loan.hostEmployeeId, dedupeKey: `loan:${loan.id}:host` }));
+    }
+
+    const fresh = out.filter(n => !known.has(n.dedupeKey));
+    const flagsChanged = Object.keys(flags).sort().join() !== Object.keys(s.lowStockFlags).sort().join();
+    if (fresh.length === 0 && reminded.size === 0 && !flagsChanged) return { created: 0 };
+    set(st => ({
+      notifications: [...fresh, ...st.notifications],
+      lowStockFlags: flags,
+      issuances: reminded.size ? st.issuances.map(i => reminded.has(i.id) ? { ...i, reminderSentAt: reminded.get(i.id) } : i) : st.issuances,
+    }));
+    return { created: fresh.length };
+  },
+
+  notificationsFor: (user) => {
+    const s = get();
+    const u = user || s.currentUser;
+    const mine = new Set(s.locations.filter(l => l.assignedStoreKeeperIds?.includes(u.id)).map(l => l.id));
+    return s.notifications.filter(n => {
+      if (n.userId) return n.userId === u.id;
+      if (u.role === 'Admin' || u.role === 'HSE Supervisor') return true;
+      return u.role === 'Store Keeper' && !!n.locationId && mine.has(n.locationId);
+    });
+  },
+
+  markNotificationsRead: (ids) => set(s => ({ notifications: s.notifications.map(n => ids.includes(n.id) ? { ...n, read: true } : n) })),
+
+  // Items an employee still holds (issued or partly returned), so a kit can flag them (BD-I468).
+  activeHoldings: (employeeId, ppeItemId) =>
+    get().issuances.filter(i =>
+      i.employeeId === employeeId && !i.isLoan && i.ppeItemId === ppeItemId &&
+      (i.status === 'issued' || i.status === 'partially_returned')),
+
+  // Single Item Issuance (PPE-034, BD-I467 Replace)
+  issueItem: (input) => {
+    const { replace, ...base } = input;
+    let issuanceData = base as Omit<Issuance, 'id' | 'status'>;
+    const fail = (message: string) => ({ success: false, id: '', message });
+
+    if (issuanceData.replacesIssuanceId && !replace) {
+      return fail('Choose the condition of the old item to replace it (BD-I467).');
+    }
+
+    // BD-I467: check the new issue first, so a blocked issue leaves the old item with the employee.
+    const blocked = validateIssue(get(), issuanceData);
+    if (blocked) return fail(replace ? `${blocked} The old item stays with the employee.` : blocked);
+
+    // Replace: return the old item and issue the new one as one transaction, one pair of signatures.
+    let snapshot: StoreSnapshot | null = null;
+    if (replace) {
+      const s0 = get();
+      const old = s0.issuances.find(i => i.id === replace.issuanceId);
+      if (!old || old.isLoan || (old.status !== 'issued' && old.status !== 'partially_returned')) {
+        return fail('The item to replace is not an active issuance.');
+      }
+      if (old.employeeId !== issuanceData.employeeId) return fail('The item to replace belongs to a different employee.');
+      if (!issuanceData.storeKeeperSignature || !issuanceData.receiverSignature) {
+        return fail('Both signatures are required. One pair covers the return and the issue.');
+      }
+      snapshot = takeSnapshot(s0);
+      const heldSerials = old.serialIds?.filter(sid => !old.returnedSerialIds?.includes(sid));
+      const ret = get().returnItem(
+        old.id, replace.condition, replace.condition === 'lost' ? false : (replace.physicalReceiptConfirmed ?? true), issuanceData.issuedBy,
+        {
+          quantity: old.quantity,
+          storeKeeperSignature: issuanceData.storeKeeperSignature,
+          employeeSignature: issuanceData.receiverSignature,
+          serialIds: old.serialIds?.length ? (replace.serialIds ?? heldSerials) : undefined,
+        }
+      );
+      if (!ret.success) { set(snapshot); return fail(ret.message || 'The old item could not be returned.'); }
+      issuanceData = { ...issuanceData, replacesIssuanceId: old.id };
+    }
+
     const state = get();
     const id = generateId();
     const item = issuanceData.ppeItemId ? state.ppeItems.find(p => p.id === issuanceData.ppeItemId) : undefined;
-    
-    // Auto-calculate expected replacement date from lifespan (Rule G5)
-    const expectedReplacementDate = item ? get().calculateLifespanDate(item, new Date(issuanceData.issueDate)) : undefined;
-
     const ref = `ISS-${new Date().getFullYear()}-${Date.now().toString().slice(-5)}-${id.slice(0, 3).toUpperCase()}`;
 
     // PPE-058: a tracked item is issued by serial; quantity = serials picked, units become Issued.
@@ -1539,16 +1970,33 @@ export const usePPEStore = create<AppState>((set, get) => ({
         to: { status: 'Issued', holderEmployeeId: issuanceData.employeeId, holderName: issuanceData.holderName, holderIssuanceId: id },
         eventTypes: ['Issue'], userId: issuanceData.issuedBy, reference: ref,
       }, state.describeSerialLocation);
-      if (!serialMove.ok) return { success: false, id: '', message: serialMove.message };
+      if (!serialMove.ok) { if (snapshot) set(snapshot); return fail(serialMove.message || 'Serial numbers could not be issued.'); }
       issuanceData = { ...issuanceData, quantity: ids.length, serialIds: ids, batchNumber: undefined };
     } else if (issuanceData.serialIds?.length) {
-      return { success: false, id: '', message: 'Serial numbers can only be picked for a serial-tracked item.' };
+      if (snapshot) set(snapshot);
+      return fail('Serial numbers can only be picked for a serial-tracked item.');
     }
+
+    // Auto-calculate expected replacement date from lifespan (Rule G5).
+    // Reused stock keeps the life it had left (BD-I472): the clock does not restart.
+    const issueDate = new Date(issuanceData.issueDate);
+    let remaining: number | undefined;
+    if (serialMove && serialMove.ok) {
+      const days = serialMove.moved.map(u => u.remainingLifespanDays).filter((d): d is number => d !== undefined);
+      if (days.length > 0) remaining = Math.min(...days);
+    } else if (issuanceData.batchNumber) {
+      const b = state.batches.find(x => x.batchNumber === issuanceData.batchNumber && x.ppeItemId === issuanceData.ppeItemId && x.locationId === issuanceData.locationId);
+      if (b?.isReused && b.remainingLifespanDays !== undefined) remaining = b.remainingLifespanDays;
+    }
+    const expectedReplacementDate = item
+      ? (remaining !== undefined ? replacementDateFromRemaining(issueDate, remaining) : get().calculateLifespanDate(item, issueDate))
+      : undefined;
 
     const newIssuance: Issuance = {
       ...issuanceData,
       id,
       reference: ref,
+      issuedQuantity: issuanceData.quantity,
       expectedReplacementDate,
       status: 'issued'
     };
@@ -1592,15 +2040,15 @@ export const usePPEStore = create<AppState>((set, get) => ({
     }
 
     let updatedIssuances = [newIssuance, ...state.issuances];
-    if (issuanceData.replacesIssuanceId) {
-      updatedIssuances = updatedIssuances.map(i => 
-        i.id === issuanceData.replacesIssuanceId ? { ...i, status: 'replaced' as const } : i
+    if (replace) {
+      updatedIssuances = updatedIssuances.map(i =>
+        i.id === replace.issuanceId ? { ...i, status: 'replaced' as const, replacedByIssuanceId: id, replaceCondition: replace.condition } : i
       );
       get().recordAudit({
         action: 'REPLACE_ISSUANCE',
         objectType: 'Issuance',
-        objectReference: issuanceData.replacesIssuanceId,
-        details: `Replaced by new issuance ${ref}`,
+        objectReference: replace.issuanceId,
+        details: `Replaced by new issuance ${ref} (old item condition: ${replace.condition})`,
         performedBy: issuanceData.issuedBy
       });
     }
@@ -1624,75 +2072,169 @@ export const usePPEStore = create<AppState>((set, get) => ({
     return { success: true, id };
   },
 
-  // Kit Issuance with Rule G7 (single signature pair) and G8 (partial issuance)
-  issueKit: ({ employeeId, kitId, locationId, quantity, itemVariants = {}, selectedItemIds, itemSerials = {}, storeKeeperSignature, receiverSignature, issuedBy }) => {
-    const state = get();
-    const kit = state.kits.find(k => k.id === kitId);
-    if (!kit) return { success: false, issuanceIds: [], message: 'Kit not found.' };
+  // Kit Issuance (BD-I468): one or more kits, lines grouped by kit, one transaction, one pair of signatures (G7).
+  // Out-of-stock lines are listed as Not issued and no request is created (G8).
+  issueKit: (data) => {
+    const state0 = get();
+    const none = (message: string) => ({ success: false, issuanceIds: [] as string[], notIssued: [] as KitNotIssued[], groupId: '', message });
 
-    const itemsToIssue = kit.items.filter(ki => !selectedItemIds || selectedItemIds.includes(ki.ppeItemId));
-    const issuanceIds: string[] = [];
+    let lines: KitLineInput[];
+    if (data.lines) {
+      lines = data.lines;
+    } else {
+      const kit = state0.kits.find(k => k.id === data.kitId);
+      if (!kit) return none('Kit not found.');
+      lines = kit.items
+        .filter(ki => !data.selectedItemIds || data.selectedItemIds.includes(ki.ppeItemId))
+        .map(ki => ({
+          lineId: ki.id, kitId: kit.id, ppeItemId: ki.ppeItemId, qty: ki.qty * data.quantity,
+          variantKey: data.itemVariants?.[ki.ppeItemId] || ki.variantKey,
+          serialIds: data.itemSerials?.[ki.ppeItemId],
+        }));
+    }
+    if (lines.length === 0) return none('Add at least one line to issue.');
+
+    // A held item is replaced at most once.
+    const replaceIds = lines.map(l => l.replaceIssuanceId).filter(Boolean);
+    if (new Set(replaceIds).size !== replaceIds.length) return none('The same held item cannot be replaced by two lines.');
 
     // PPE-058: each unit of a tracked kit line needs its own serial. Check every line before issuing any.
-    for (const ki of itemsToIssue) {
-      const ppeItem = state.ppeItems.find(p => p.id === ki.ppeItemId);
-      if (!ppeItem?.serialTracked) continue;
-      const reqQty = ki.qty * quantity;
-      const inStock = state.inStockSerials(ppeItem.id, locationId).length;
-      const expected = Math.min(reqQty, inStock);
-      const picked = itemSerials[ki.ppeItemId] || [];
+    for (const ln of lines) {
+      const ppeItem = state0.ppeItems.find(p => p.id === ln.ppeItemId);
+      if (!ppeItem?.serialTracked || ln.held === 'skip') continue;
+      const inStock = state0.inStockSerials(ppeItem.id, data.locationId).length;
+      const expected = Math.min(ln.qty, inStock);
+      const picked = ln.serialIds || [];
       if (expected > 0 && picked.length !== expected) {
-        return { success: false, issuanceIds: [], message: `${ppeItem.itemCode}: pick ${expected} serial number(s), one per unit (${picked.length} picked).` };
+        return none(`${ppeItem.itemCode}: pick ${expected} serial number(s), one per unit (${picked.length} picked).`);
       }
       for (const sid of picked) {
-        const u = state.serialUnits.find(s => s.id === sid);
-        if (!u || u.ppeItemId !== ppeItem.id || u.status !== 'In Stock' || u.locationId !== locationId) {
-          return { success: false, issuanceIds: [], message: `${u?.serial || sid} is not In Stock at this location${u ? ` (${state.describeSerialLocation(u)})` : ''}.` };
+        const u = state0.serialUnits.find(s => s.id === sid);
+        if (!u || u.ppeItemId !== ppeItem.id || u.status !== 'In Stock' || u.locationId !== data.locationId) {
+          return none(`${u?.serial || sid} is not In Stock at this location${u ? ` (${state0.describeSerialLocation(u)})` : ''}.`);
         }
       }
     }
 
-    for (const ki of itemsToIssue) {
-      const ppeItem = state.ppeItems.find(p => p.id === ki.ppeItemId);
-      if (!ppeItem) continue;
+    const snapshot = takeSnapshot(state0);
+    const groupId = generateId();
+    const issuanceIds: string[] = [];
+    const notIssued: KitNotIssued[] = [];
 
-      const reqQty = ki.qty * quantity;
-      const bal = get().stockBalances.find(b => b.ppeItemId === ki.ppeItemId && b.locationId === locationId);
-      const availQty = bal ? Math.max(0, bal.quantityOnHand - (bal.quarantinedOnHand || 0)) : 0;
+    for (const ln of lines) {
+      const state = get();
+      const ppeItem = state.ppeItems.find(p => p.id === ln.ppeItemId);
+      const skip = (reason: string) => notIssued.push({ lineId: ln.lineId, kitId: ln.kitId, ppeItemId: ln.ppeItemId, reason });
+      if (!ppeItem || !ppeItem.active || ppeItem.deletedAt) { skip('Item is inactive or removed'); continue; }
 
-      // Rule G8: Partial issuance when stock is limited
-      const issueQty = ppeItem.serialTracked ? (itemSerials[ki.ppeItemId] || []).length : Math.min(reqQty, availQty);
-      if (issueQty <= 0) continue; // Skip out-of-stock items without blocking others
+      const gender = state.validateGenderMatch(data.employeeId, ppeItem.id, ln.variantKey);
+      if (!gender.valid) { skip(gender.reason || 'Gender mismatch'); continue; }
 
-      // Find FIFO batch
-      const batch = state.batches
-        .filter(b => b.ppeItemId === ki.ppeItemId && b.locationId === locationId && b.availableQty > 0 && b.status === 'Active')
-        .sort((a, b) => new Date(a.createdAt).getTime() - new Date(b.createdAt).getTime())[0];
+      const held = state.activeHoldings(data.employeeId, ppeItem.id);
+      if (held.length > 0 && ln.held === 'skip') { skip('Already held (skipped)'); continue; }
 
-      const res = get().issueItem({
-        employeeId,
-        kitId,
-        ppeItemId: ki.ppeItemId,
-        locationId,
-        quantity: issueQty,
-        batchNumber: batch?.batchNumber,
-        variantKey: itemVariants[ki.ppeItemId] || ki.variantKey,
-        issueDate: new Date().toISOString(),
-        serialIds: ppeItem.serialTracked ? itemSerials[ki.ppeItemId] : undefined,
-        storeKeeperSignature,
-        receiverSignature,
-        issuedBy
-      });
+      // How much of the line can be issued from this location.
+      let issueQty: number;
+      if (ppeItem.serialTracked) {
+        issueQty = (ln.serialIds || []).length;
+      } else {
+        const bal = state.stockBalances.find(b => b.ppeItemId === ppeItem.id && b.locationId === data.locationId);
+        const avail = bal ? Math.max(0, bal.quantityOnHand - (bal.quarantinedOnHand || 0)) : 0;
+        issueQty = Math.min(ln.qty, avail);
+      }
+      if (issueQty <= 0) { skip('Out of stock'); continue; }
+      if (issueQty < ln.qty) skip(`Partly issued: ${issueQty} of ${ln.qty} (rest out of stock)`);
 
-      if (res.success) issuanceIds.push(res.id);
+      // FIFO: oldest batches first; a line that spans two batches becomes two issuances of the same group.
+      const chunks: { batchNumber?: string; qty: number }[] = [];
+      if (ppeItem.serialTracked) {
+        chunks.push({ qty: issueQty });
+      } else {
+        let left = issueQty;
+        const fifo = state.batches
+          .filter(b => b.ppeItemId === ppeItem.id && b.locationId === data.locationId && b.availableQty > 0 && b.status === 'Active')
+          .sort((a, b) => new Date(a.createdAt).getTime() - new Date(b.createdAt).getTime());
+        for (const b of fifo) {
+          if (left <= 0) break;
+          const take = Math.min(left, b.availableQty);
+          chunks.push({ batchNumber: b.batchNumber, qty: take });
+          left -= take;
+        }
+        if (left > 0) chunks.push({ qty: left }); // stock exists without batch records
+      }
+
+      for (let c = 0; c < chunks.length; c++) {
+        const chunk = chunks[c];
+        const res = get().issueItem({
+          employeeId: data.employeeId,
+          kitId: ln.kitId,
+          kitGroupId: groupId,
+          ppeItemId: ppeItem.id,
+          locationId: data.locationId,
+          quantity: chunk.qty,
+          batchNumber: chunk.batchNumber,
+          variantKey: ln.variantKey,
+          issueDate: new Date().toISOString(),
+          serialIds: ppeItem.serialTracked ? ln.serialIds : undefined,
+          storeKeeperSignature: data.storeKeeperSignature,
+          receiverSignature: data.receiverSignature,
+          issuedBy: data.issuedBy,
+          ...(c === 0 && ln.replaceIssuanceId
+            ? { replace: { issuanceId: ln.replaceIssuanceId, condition: ln.replaceCondition || 'good', physicalReceiptConfirmed: ln.physicalReceiptConfirmed, serialIds: ln.replaceSerialIds } }
+            : {}),
+        });
+        if (!res.success) {
+          set(snapshot); // all lines or nothing
+          return none(res.message || 'Kit issue failed.');
+        }
+        issuanceIds.push(res.id);
+      }
     }
 
-    return { success: issuanceIds.length > 0, issuanceIds, message: issuanceIds.length === 0 ? 'Nothing was issued: no line had stock.' : undefined };
+    if (issuanceIds.length === 0) {
+      return { success: false, issuanceIds, notIssued, groupId, message: 'Nothing was issued: no line had stock.' };
+    }
+    get().recordAudit({
+      action: 'ISSUE_KIT',
+      objectType: 'Issuance',
+      objectReference: groupId,
+      details: `Kit issue to ${data.employeeId}: ${issuanceIds.length} issuance(s), ${notIssued.length} line(s) not issued`,
+      after: { issuanceIds, notIssued },
+      performedBy: data.issuedBy
+    });
+    return { success: true, issuanceIds, notIssued, groupId };
   },
 
-  // Multi-line Loan Issuance (PPE-036, PPE-041)
-  issueLoan: ({ holderName, holderType, companyName, contactNumber, hostEmployeeId, locationId, expectedReturnDate, items, storeKeeperSignature, receiverSignature, issuedBy }) => {
+  // Multi-line Loan Issuance (PPE-036, PPE-041, BD-I470)
+  issueLoan: ({ holderName, holderType, companyName, contactNumber, nationalId, hostEmployeeId, locationId, expectedReturnDate, items, storeKeeperSignature, receiverSignature, issuedBy }) => {
     const state = get();
+    const fail = (message: string) => ({ success: false, reference: '', message });
+    if (!holderName?.trim()) return fail('Recipient name is required.');
+    if (!companyName?.trim()) return fail('Recipient company is required.');
+    if (!contactNumber?.trim()) return fail('Recipient phone is required: it is used to call for the return.');
+    if (!hostEmployeeId) return fail('Host employee is required.');
+    if (!expectedReturnDate) return fail('Expected return date is required.');
+    if (!storeKeeperSignature || !receiverSignature) return fail('Both signatures are required: Store Keeper and recipient.');
+    if (items.length === 0) return fail('Add at least one item line.');
+
+    // Stock check for every line (several lines of one item share the same stock).
+    const lineLoc = (it: { locationId?: string }) => it.locationId || locationId;
+    const wanted = new Map<string, number>();
+    for (const it of items) {
+      const item = state.ppeItems.find(p => p.id === it.ppeItemId);
+      if (!item || !item.active || item.deletedAt) return fail(`${item?.itemCode || it.ppeItemId} is inactive or removed.`);
+      if (item.serialTracked) continue;
+      if (!(it.quantity > 0)) return fail(`${item.itemCode}: quantity must be above zero.`);
+      const key = `${item.id}|${lineLoc(it)}`;
+      wanted.set(key, (wanted.get(key) || 0) + it.quantity);
+    }
+    for (const [key, qty] of wanted) {
+      const [itemId, lineLocationId] = key.split('|');
+      const bal = state.stockBalances.find(b => b.ppeItemId === itemId && b.locationId === lineLocationId);
+      const avail = bal ? Math.max(0, bal.quantityOnHand - (bal.quarantinedOnHand || 0)) : 0;
+      if (avail < qty) return fail(`Insufficient stock for ${state.ppeItems.find(p => p.id === itemId)?.itemCode} at this location (Available: ${avail}, Requested: ${qty}).`);
+    }
+
     const loanId = generateId();
     const ref = `LN-${new Date().getFullYear()}-${Date.now().toString().slice(-5)}`;
 
@@ -1706,7 +2248,7 @@ export const usePPEStore = create<AppState>((set, get) => ({
       if (!item?.serialTracked) { movedByLine.push([]); continue; }
       const res = moveSerialUnits(serialUnits, serialEvents, {
         ppeItemId: item.id, serialIds: it.serialIds || [],
-        expect: { status: 'In Stock', locationId },
+        expect: { status: 'In Stock', locationId: lineLoc(it) },
         to: { status: 'On Loan', holderName: companyName ? `${holderName} (${companyName})` : holderName, holderIssuanceId: loanId },
         eventTypes: ['Loan'], userId: issuedBy, reference: ref,
       }, state.describeSerialLocation);
@@ -1717,24 +2259,15 @@ export const usePPEStore = create<AppState>((set, get) => ({
       it.quantity = (it.serialIds || []).length;
     }
 
-    const lineItems: LoanLineItem[] = items.map((it, i) => ({
-      id: generateId(),
-      ppeItemId: it.ppeItemId,
-      quantity: it.quantity,
-      returnedQty: 0,
-      status: 'open' as const,
-      ...(movedByLine[i].length ? { serialIds: movedByLine[i].map(u => u.id), returnedSerialIds: [] } : {})
-    }));
-
-    const totalQty = items.reduce((sum, it) => sum + it.quantity, 0);
-
     let newBalances = [...state.stockBalances];
     let newBatches = [...state.batches];
     let newMovements = [...state.stockMovements];
+    const lineBatches: (string | undefined)[] = [];
 
     for (const it of items) {
       // Deduct from stock balances
-      const balIdx = newBalances.findIndex(b => b.ppeItemId === it.ppeItemId && b.locationId === locationId);
+      const itLoc = lineLoc(it);
+      const balIdx = newBalances.findIndex(b => b.ppeItemId === it.ppeItemId && b.locationId === itLoc);
       if (balIdx >= 0) {
         newBalances[balIdx] = { ...newBalances[balIdx], quantityOnHand: Math.max(0, newBalances[balIdx].quantityOnHand - it.quantity) };
       }
@@ -1742,17 +2275,20 @@ export const usePPEStore = create<AppState>((set, get) => ({
       // Tracked line: deduct the batch of each picked serial
       const lineIdx = items.indexOf(it);
       if (movedByLine[lineIdx].length > 0) {
-        newBatches = deductSerialBatches(newBatches, movedByLine[lineIdx], locationId);
+        newBatches = deductSerialBatches(newBatches, movedByLine[lineIdx], itLoc);
       }
 
       // Deduct from FIFO batch
       let batchToDeduct = movedByLine[lineIdx].length > 0 ? undefined : it.batchNumber;
       if (!batchToDeduct && movedByLine[lineIdx].length === 0) {
-        const foundBatch = newBatches.find(b => b.ppeItemId === it.ppeItemId && b.locationId === locationId && b.availableQty >= it.quantity && b.status === 'Active');
+        const foundBatch = newBatches
+          .filter(b => b.ppeItemId === it.ppeItemId && b.locationId === itLoc && b.availableQty >= it.quantity && b.status === 'Active')
+          .sort((a, b) => new Date(a.createdAt).getTime() - new Date(b.createdAt).getTime())[0];
         batchToDeduct = foundBatch?.batchNumber;
       }
+      lineBatches.push(batchToDeduct);
       if (batchToDeduct) {
-        const batchIdx = newBatches.findIndex(b => b.batchNumber === batchToDeduct && b.ppeItemId === it.ppeItemId && b.locationId === locationId);
+        const batchIdx = newBatches.findIndex(b => b.batchNumber === batchToDeduct && b.ppeItemId === it.ppeItemId && b.locationId === itLoc);
         if (batchIdx >= 0) {
           const updatedAvail = Math.max(0, newBatches[batchIdx].availableQty - it.quantity);
           newBatches[batchIdx] = {
@@ -1767,7 +2303,7 @@ export const usePPEStore = create<AppState>((set, get) => ({
         id: generateId(),
         type: 'out',
         ppeItemId: it.ppeItemId,
-        locationId,
+        locationId: itLoc,
         quantity: it.quantity,
         reason: `Temporary custody loan to ${holderName} (${companyName || holderType})`,
         reference: ref,
@@ -1776,6 +2312,18 @@ export const usePPEStore = create<AppState>((set, get) => ({
       });
     }
 
+    const lineItems: LoanLineItem[] = items.map((it, i) => ({
+      id: generateId(),
+      ppeItemId: it.ppeItemId,
+      quantity: it.quantity,
+      returnedQty: 0,
+      status: 'open' as const,
+      batchNumber: lineBatches[i],
+      locationId: lineLoc(it),
+      ...(movedByLine[i].length ? { serialIds: movedByLine[i].map(u => u.id), returnedSerialIds: [] } : {})
+    }));
+    const totalQty = items.reduce((sum, it) => sum + it.quantity, 0);
+
     const newLoanIssuance: Issuance = {
       id: loanId,
       reference: ref,
@@ -1783,9 +2331,11 @@ export const usePPEStore = create<AppState>((set, get) => ({
       holderType,
       companyName,
       contactNumber,
-      hostEmployeeId,
+      nationalId: nationalId || undefined,
+      hostEmployeeId, // reference only: custody is on the recipient
       locationId,
       quantity: totalQty,
+      issuedQuantity: totalQty,
       ppeItemId: items[0]?.ppeItemId,
       batchNumber: items[0]?.batchNumber,
       issueDate: new Date().toISOString(),
@@ -1818,24 +2368,41 @@ export const usePPEStore = create<AppState>((set, get) => ({
     return { success: true, reference: ref, id: loanId };
   },
 
-  // Multi-line Loan Return (PPE-037, Rule G6, PPE-038)
+  // Multi-line Loan Return (PPE-037, BD-I471, Rule G6, PPE-038)
   returnLoan: ({ loanId, returnedLines, storeKeeperSignature, receiverSignature, returnedBy }) => {
     const state = get();
     const loan = state.issuances.find(i => i.id === loanId);
     if (!loan || loan.status === 'returned') {
       return { success: false, message: 'Loan not found or already closed.' };
     }
+    if (!storeKeeperSignature || !receiverSignature) {
+      return { success: false, message: 'Both signatures are required to return a loan (Store Keeper and recipient), also for Lost.' };
+    }
 
-    let updatedLines = loan.lines ? [...loan.lines] : [];
+    const updatedLines = loan.lines ? [...loan.lines] : [];
     let newBalances = [...state.stockBalances];
+    let newBatches = [...state.batches];
     let newScraps = [...state.scrapEntries];
     let newMovements = [...state.stockMovements];
-    let newReturns = [...state.issuanceReturns];
+    const newReturns: IssuanceReturn[] = [];
+    const ref = loan.reference || loan.id;
+    const originOf = (line: LoanLineItem) => line.locationId || loan.locationId;
 
-    const usedLoc = state.locations.find(l => l.locationType === 'Used' || l.stockCondition === 'Used') || state.locations[0];
-    const scrapLoc = state.locations.find(l => l.locationType === 'Scrap' || l.stockCondition === 'Scrap') || state.locations[0];
+    // Validate every line before changing anything.
+    for (const ret of returnedLines) {
+      const line = updatedLines.find(l => l.id === ret.lineId);
+      if (!line) return { success: false, message: 'A returned line does not belong to this loan.' };
+      const outstanding = line.quantity - (line.returnedQty || 0);
+      const item = state.ppeItems.find(p => p.id === line.ppeItemId);
+      if (!item?.serialTracked && (ret.quantity <= 0 || ret.quantity > outstanding)) {
+        return { success: false, message: `${item?.itemCode || 'Item'}: return between 1 and ${outstanding} unit(s).` };
+      }
+      const lineOrigin = state.locations.find(l => l.id === originOf(line));
+      if (ret.condition === 'good' && !findSiteLocation(state.locations, originOf(line), 'Used')) return { success: false, message: missingSiteLocationMessage('Used', lineOrigin) };
+      if ((ret.condition === 'damaged' || ret.condition === 'worn_out') && !findSiteLocation(state.locations, originOf(line), 'Scrap')) return { success: false, message: missingSiteLocationMessage('Scrap', lineOrigin) };
+    }
 
-    // PPE-058: tracked lines return the exact serials the borrower holds. Validate all before changing anything.
+    // PPE-058: tracked lines return the exact serials the borrower holds.
     let serialUnits = state.serialUnits;
     let serialEvents = state.serialEvents;
     const returnedSerialsByLine = new Map<string, string[]>();
@@ -1853,12 +2420,12 @@ export const usePPEStore = create<AppState>((set, get) => ({
           return { success: false, message: `${u.serial} is not held by this borrower. ${state.describeSerialLocation(u)}.` };
         }
       }
-      const target = serialReturnTarget(ret.condition, usedLoc.id, scrapLoc.id);
+      const target = serialReturnTarget(ret.condition, findSiteLocation(state.locations, originOf(line), 'Used')?.id || '', findSiteLocation(state.locations, originOf(line), 'Scrap')?.id || '', true, loanLineRemaining(line, state.batches, originOf(line)));
       const res = moveSerialUnits(serialUnits, serialEvents, {
         ppeItemId: item.id, serialIds: ids,
         expect: { status: 'On Loan', holderIssuanceId: loanId },
         to: target.to, eventTypes: ['Loan return', ...target.extraEvents],
-        userId: returnedBy, reference: loan.reference || loan.id, note: `Condition: ${ret.condition}`,
+        userId: returnedBy, reference: ref, note: `Condition: ${ret.condition}`,
       }, state.describeSerialLocation);
       if (!res.ok) return { success: false, message: res.message };
       serialUnits = res.serialUnits;
@@ -1869,11 +2436,8 @@ export const usePPEStore = create<AppState>((set, get) => ({
 
     for (const ret of returnedLines) {
       const lineIdx = updatedLines.findIndex(l => l.id === ret.lineId);
-      if (lineIdx === -1) continue;
-
       const currentLine = updatedLines[lineIdx];
-      const prevReturned = currentLine.returnedQty || 0;
-      const newReturned = prevReturned + ret.quantity;
+      const newReturned = (currentLine.returnedQty || 0) + ret.quantity;
       const isLineClosed = newReturned >= currentLine.quantity;
 
       updatedLines[lineIdx] = {
@@ -1886,72 +2450,33 @@ export const usePPEStore = create<AppState>((set, get) => ({
           : {})
       };
 
-      const ppeItemId = currentLine.ppeItemId;
-
-      // Condition routing (Rule G6)
-      if (ret.condition === 'good' && ppeItemId) {
-        // Routes to Used location
-        const balIdx = newBalances.findIndex(b => b.ppeItemId === ppeItemId && b.locationId === usedLoc.id);
-        if (balIdx >= 0) {
-          newBalances[balIdx] = { ...newBalances[balIdx], quantityOnHand: newBalances[balIdx].quantityOnHand + ret.quantity };
-        } else {
-          newBalances.push({ id: generateId(), ppeItemId, locationId: usedLoc.id, quantityOnHand: ret.quantity, quarantinedOnHand: 0 });
-        }
-
-        newMovements.push({
-          id: generateId(),
-          type: 'in',
-          ppeItemId,
-          locationId: usedLoc.id,
-          quantity: ret.quantity,
-          reason: `Loan line returned (Good -> Used) [${loan.reference || loan.id}]`,
-          reference: loan.reference || loan.id,
-          createdBy: returnedBy,
-          createdAt: new Date().toISOString()
-        });
-      } else if ((ret.condition === 'damaged' || ret.condition === 'worn_out') && ppeItemId) {
-        // Auto-scraps to Scrap location (Rule G6 & PPE-038)
-        const newScrapId = generateId();
-        newScraps.push({
-          id: newScrapId,
-          ppeItemId,
-          locationId: scrapLoc.id,
-          quantity: ret.quantity,
-          reason: `Auto-scrapped from loan return (Condition: ${ret.condition}) [${loan.reference || loan.id}]`,
-          relatedReferenceId: loan.id,
-          reversed: false,
-          scrappedBy: returnedBy,
-          createdAt: new Date().toISOString()
-        });
-
-        const balIdx = newBalances.findIndex(b => b.ppeItemId === ppeItemId && b.locationId === scrapLoc.id);
-        if (balIdx >= 0) {
-          newBalances[balIdx] = { ...newBalances[balIdx], quantityOnHand: newBalances[balIdx].quantityOnHand + ret.quantity };
-        } else {
-          newBalances.push({ id: generateId(), ppeItemId, locationId: scrapLoc.id, quantityOnHand: ret.quantity, quarantinedOnHand: 0 });
-        }
-
-        newMovements.push({
-          id: generateId(),
-          type: 'in',
-          ppeItemId,
-          locationId: scrapLoc.id,
-          quantity: ret.quantity,
-          reason: `Loan line returned (Damaged -> Scrap) [${loan.reference || loan.id}]`,
-          reference: loan.reference || loan.id,
-          createdBy: returnedBy,
-          createdAt: new Date().toISOString()
-        });
-      }
-      // If lost: closed with no inventory restored
+      // Condition routing (Rule G6): Good -> Used of the same site as Reused; Damaged / Worn Out -> Scrap; Lost -> no movement.
+      const item = state.ppeItems.find(p => p.id === currentLine.ppeItemId);
+      const routed = applyReturnStock({
+        locations: state.locations, stockBalances: newBalances, batches: newBatches, stockMovements: newMovements, scrapEntries: newScraps,
+        ppeItemId: currentLine.ppeItemId, quantity: ret.quantity, condition: ret.condition, physicallyReceived: true,
+        originLocationId: originOf(currentLine), originBatchNumber: currentLine.batchNumber,
+        remainingDays: loanLineRemaining(currentLine, state.batches, originOf(currentLine)),
+        tracked: !!item?.serialTracked, reference: ref, relatedId: loan.id, userId: returnedBy, label: 'Loan line returned',
+      });
+      if (routed.ok === false) return { success: false, message: routed.message };
+      newBalances = routed.stockBalances;
+      newBatches = routed.batches;
+      newMovements = routed.stockMovements;
+      newScraps = routed.scrapEntries;
 
       newReturns.push({
         id: generateId(),
         issuanceId: loan.id,
         lineId: ret.lineId,
+        ppeItemId: currentLine.ppeItemId,
+        locationId: originOf(currentLine),
+        quantity: ret.quantity,
         condition: ret.condition,
         physicalReceiptConfirmed: ret.condition !== 'lost',
         autoScrapped: ret.condition === 'damaged' || ret.condition === 'worn_out',
+        storeKeeperSignature,
+        employeeSignature: receiverSignature,
         returnedBy,
         returnDate: new Date().toISOString()
       });
@@ -1963,56 +2488,54 @@ export const usePPEStore = create<AppState>((set, get) => ({
       issuances: state.issuances.map(i => i.id === loanId ? {
         ...i,
         lines: updatedLines,
+        quantity: updatedLines.reduce((sum, l) => sum + Math.max(0, l.quantity - (l.returnedQty || 0)), 0) || i.quantity,
         status: allLinesClosed ? 'returned' as const : 'issued' as const
       } : i),
       stockBalances: newBalances,
+      batches: newBatches,
       scrapEntries: newScraps,
       stockMovements: newMovements,
-      issuanceReturns: newReturns,
+      issuanceReturns: [...newReturns, ...state.issuanceReturns],
       serialUnits,
       serialEvents
     });
 
+    const lostLines = returnedLines.filter(r => r.condition === 'lost').length;
     get().recordAudit({
       action: 'RETURN_LOAN',
       objectType: 'Issuance',
-      objectReference: loan.reference || loan.id,
-      details: `Loan items returned (${returnedLines.length} line(s)). Status: ${allLinesClosed ? 'Closed' : 'Partially Returned'}`,
+      objectReference: ref,
+      details: `Loan items returned (${returnedLines.length} line(s)). Status: ${allLinesClosed ? 'Closed' : 'Partially Returned'}.` +
+        (lostLines ? ` ${lostLines} line(s) closed as Lost, recorded against the recipient ${loan.holderName || ''}${loan.companyName ? ` (${loan.companyName})` : ''}, not the host.` : ''),
       performedBy: returnedBy
     });
 
     return { success: true };
   },
 
-  returnLoanLine: (issuanceId, lineId, condition, returnedBy) => {
-    const state = get();
-    const issuance = state.issuances.find(i => i.id === issuanceId);
-    if (!issuance) return;
-
-    if (issuance.lines && issuance.lines.length > 0) {
-      const line = issuance.lines.find(l => l.id === lineId);
-      const remainingQty = line ? Math.max(1, line.quantity - (line.returnedQty || 0)) : 1;
-      // Whole-line return: a tracked line returns every serial still out on it.
-      const outstanding = line?.serialIds?.filter(s => !line.returnedSerialIds?.includes(s));
-      get().returnLoan({
-        loanId: issuanceId,
-        returnedLines: [{ lineId, quantity: remainingQty, condition, serialIds: outstanding }],
-        returnedBy
-      });
-    } else {
-      get().returnItem(issuanceId, condition, condition !== 'lost', returnedBy);
-    }
-  },
-
-  // PPE Returns (PPE-038) with Condition Routing (G6)
+  // PPE Returns (PPE-038, BD-I472) with Condition Routing (G6)
   returnItem: (issuanceId, condition, physicalReceiptConfirmed, returnedBy, options) => {
     const state = get();
     const issuance = state.issuances.find(i => i.id === issuanceId);
-    if (!issuance || issuance.status === 'returned') return { success: false, message: 'Issuance not found or already returned.' };
+    if (!issuance || (issuance.status !== 'issued' && issuance.status !== 'partially_returned')) {
+      return { success: false, message: 'Issuance not found or already closed.' };
+    }
 
+    if (!options?.storeKeeperSignature || !options?.employeeSignature) {
+      return { success: false, message: 'Both signatures are required to return an item (Store Keeper and employee), also for Lost.' };
+    }
     let returnQty = (options?.quantity && options.quantity > 0) ? Math.min(options.quantity, issuance.quantity) : issuance.quantity;
     const isDamagedOrWornOut = condition === 'damaged' || condition === 'worn_out';
-    const autoScrapped = isDamagedOrWornOut && physicalReceiptConfirmed;
+    if (isDamagedOrWornOut && !physicalReceiptConfirmed) {
+      return { success: false, message: 'Physical receipt must be confirmed for damaged or worn out items (PPE-038).' };
+    }
+    const usedLoc = findSiteLocation(state.locations, issuance.locationId, 'Used');
+    const scrapLoc = findSiteLocation(state.locations, issuance.locationId, 'Scrap');
+    const origin = state.locations.find(l => l.id === issuance.locationId);
+    if (condition === 'good' && !usedLoc) return { success: false, message: missingSiteLocationMessage('Used', origin) };
+    if (isDamagedOrWornOut && !scrapLoc) return { success: false, message: missingSiteLocationMessage('Scrap', origin) };
+
+    const remainingDays = remainingLifespanDays(issuance.expectedReplacementDate);
 
     // PPE-058: a tracked item returns the exact serials the employee holds on this issuance.
     const item = state.ppeItems.find(p => p.id === issuance.ppeItemId);
@@ -2027,9 +2550,7 @@ export const usePPEStore = create<AppState>((set, get) => ({
           return { success: false, message: `${u.serial} is not held by this employee on this issuance. ${state.describeSerialLocation(u)}.` };
         }
       }
-      const usedLocId = (state.locations.find(l => l.locationType === 'Used' || l.stockCondition === 'Used') || state.locations[0]).id;
-      const scrapLocId = (state.locations.find(l => isScrapLocation(l)) || state.locations[0]).id;
-      const target = serialReturnTarget(condition, usedLocId, scrapLocId, physicalReceiptConfirmed);
+      const target = serialReturnTarget(condition, usedLoc?.id || '', scrapLoc?.id || '', physicalReceiptConfirmed, remainingDays);
       serialMove = moveSerialUnits(state.serialUnits, state.serialEvents, {
         ppeItemId: item.id, serialIds: ids,
         expect: { status: 'Issued', holderIssuanceId: issuanceId },
@@ -2040,9 +2561,23 @@ export const usePPEStore = create<AppState>((set, get) => ({
       returnQty = ids.length;
     }
 
+    const ref = issuance.reference || issuance.id;
+    const routed = issuance.ppeItemId
+      ? applyReturnStock({
+          locations: state.locations, stockBalances: state.stockBalances, batches: state.batches, stockMovements: state.stockMovements, scrapEntries: state.scrapEntries,
+          ppeItemId: issuance.ppeItemId, quantity: returnQty, condition, physicallyReceived: physicalReceiptConfirmed,
+          originLocationId: issuance.locationId, originBatchNumber: issuance.batchNumber, remainingDays,
+          tracked: !!item?.serialTracked, reference: ref, relatedId: issuance.id, userId: returnedBy, label: 'Return',
+        })
+      : null;
+    if (routed && routed.ok === false) return { success: false, message: routed.message };
+
+    const autoScrapped = isDamagedOrWornOut && physicalReceiptConfirmed;
     const newReturn: IssuanceReturn = {
       id: generateId(),
       issuanceId,
+      ppeItemId: issuance.ppeItemId,
+      locationId: issuance.locationId,
       quantity: returnQty,
       condition,
       physicalReceiptConfirmed,
@@ -2053,66 +2588,32 @@ export const usePPEStore = create<AppState>((set, get) => ({
       returnDate: new Date().toISOString()
     };
 
-    let newBalances = [...state.stockBalances];
-    let newScraps = [...state.scrapEntries];
-
-    // G6: Good condition routes to Used location
-    if (condition === 'good' && issuance.ppeItemId) {
-      const usedLoc = state.locations.find(l => l.locationType === 'Used' || l.stockCondition === 'Used') || state.locations[0];
-      const balIdx = newBalances.findIndex(b => b.ppeItemId === issuance.ppeItemId && b.locationId === usedLoc.id);
-      if (balIdx >= 0) {
-        newBalances[balIdx] = { ...newBalances[balIdx], quantityOnHand: newBalances[balIdx].quantityOnHand + returnQty };
-      } else {
-        newBalances.push({ id: generateId(), ppeItemId: issuance.ppeItemId, locationId: usedLoc.id, quantityOnHand: returnQty, quarantinedOnHand: 0 });
-      }
-    } else if (autoScrapped && issuance.ppeItemId) {
-      // G6: Damaged or Worn Out routes to Scrap location
-      const scrapLoc = state.locations.find(l => l.locationType === 'Scrap' || l.stockCondition === 'Scrap') || state.locations[0];
-      const newScrapId = generateId();
-      newScraps.push({
-        id: newScrapId,
-        ppeItemId: issuance.ppeItemId,
-        locationId: scrapLoc.id,
-        batchNumber: issuance.batchNumber,
-        quantity: returnQty,
-        reason: `Auto-scrapped from return (Condition: ${condition})`,
-        relatedReferenceId: issuance.id,
-        reversed: false,
-        scrappedBy: returnedBy,
-        createdAt: new Date().toISOString()
-      });
-
-      const balIdx = newBalances.findIndex(b => b.ppeItemId === issuance.ppeItemId && b.locationId === scrapLoc.id);
-      if (balIdx >= 0) {
-        newBalances[balIdx] = { ...newBalances[balIdx], quantityOnHand: newBalances[balIdx].quantityOnHand + returnQty };
-      } else {
-        newBalances.push({ id: generateId(), ppeItemId: issuance.ppeItemId, locationId: scrapLoc.id, quantityOnHand: returnQty, quarantinedOnHand: 0 });
-      }
-    }
-
     const remainingQty = issuance.quantity - returnQty;
     const isFullyReturned = remainingQty <= 0;
 
     set({
       issuances: state.issuances.map(i => i.id === issuanceId ? {
         ...i,
+        issuedQuantity: i.issuedQuantity ?? i.quantity,
         quantity: remainingQty > 0 ? remainingQty : i.quantity,
-        status: isFullyReturned ? ('returned' as const) : ('partially_returned' as const),
+        status: isFullyReturned ? (condition === 'lost' ? ('lost' as const) : ('returned' as const)) : ('partially_returned' as const),
+        ...(isFullyReturned && condition === 'lost' ? { closedAs: 'lost' as const } : {}),
         ...(serialMove && serialMove.ok
           ? { returnedSerialIds: [...(i.returnedSerialIds || []), ...serialMove.moved.map(u => u.id)] }
           : {})
       } : i),
       issuanceReturns: [newReturn, ...state.issuanceReturns],
-      stockBalances: newBalances,
-      scrapEntries: newScraps,
+      ...(routed && routed.ok
+        ? { stockBalances: routed.stockBalances, batches: routed.batches, stockMovements: routed.stockMovements, scrapEntries: routed.scrapEntries }
+        : {}),
       ...(serialMove && serialMove.ok ? { serialUnits: serialMove.serialUnits, serialEvents: serialMove.serialEvents } : {})
     });
 
     get().recordAudit({
-      action: 'RETURN_PPE',
+      action: condition === 'lost' ? 'RETURN_PPE_LOST' : 'RETURN_PPE',
       objectType: 'Issuance',
-      objectReference: issuance.reference || issuance.id,
-      details: `Returned ${returnQty} unit(s) with condition ${condition}. ${isFullyReturned ? 'Fully returned.' : `Remaining: ${remainingQty}`}` +
+      objectReference: ref,
+      details: `Returned ${returnQty} unit(s) with condition ${condition}. ${isFullyReturned ? (condition === 'lost' ? 'Closed as Lost, no stock movement.' : 'Fully returned.') : `Remaining: ${remainingQty}`}` +
         (serialMove && serialMove.ok ? ` Serials: ${serialMove.moved.map(u => `${u.serial} -> ${u.status}`).join(', ')}` : ''),
       performedBy: returnedBy
     });
@@ -2125,7 +2626,7 @@ export const usePPEStore = create<AppState>((set, get) => ({
     const scrap = state.scrapEntries.find(s => s.id === id);
     if (!scrap || scrap.reversed) return;
 
-    const usedLoc = state.locations.find(l => l.locationType === 'Used' || l.stockCondition === 'Used') || state.locations[0];
+    const usedLoc = findSiteLocation(state.locations, scrap.locationId, 'Used') || state.locations.find(l => isUsedLoc(l)) || state.locations[0];
     let newBalances = [...state.stockBalances];
 
     // Deduct from scrap location
@@ -2195,6 +2696,7 @@ export const usePPEStore = create<AppState>((set, get) => ({
       ppeItemId: item.ppeItemId,
       locationId: item.locationId || get().locations[0]?.id || 'loc-1',
       quantity: item.quantity || 1,
+      issuedQuantity: item.quantity || 1,
       batchNumber: item.batchNumber || 'HISTORICAL',
       issueDate: item.issueDate || new Date().toISOString(),
       expectedReplacementDate: item.expectedReplacementDate,

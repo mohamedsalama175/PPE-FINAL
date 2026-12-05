@@ -15,13 +15,19 @@ export default function OpeningBalances() {
   return (
     <div className="space-y-6">
       <PageHeader 
-        title="Opening Balances (PPE-024)" 
-        description="Physical stock count on go-live per location. Once completed, locations are locked and modifications use adjustments."
+        title="Opening Balances & Goods Receipts (BD-I515)"
+        description="Every new batch enters here. Opening Balance is the go-live count (once per location, then locked). Goods Receipt is a new delivery and stays open at any time."
         actions={
-          <Button onClick={() => navigate('/stock/opening-balances/new')}>
-            <Plus className="w-4 h-4 mr-2" />
-            Record Opening Balance
-          </Button>
+          <div className="flex gap-2">
+            <Button variant="secondary" onClick={() => navigate('/stock/opening-balances/new?type=goods-receipt')}>
+              <Plus className="w-4 h-4 mr-2" />
+              Record Goods Receipt
+            </Button>
+            <Button onClick={() => navigate('/stock/opening-balances/new')}>
+              <Plus className="w-4 h-4 mr-2" />
+              Record Opening Balance
+            </Button>
+          </div>
         }
       />
 
@@ -73,6 +79,16 @@ export default function OpeningBalances() {
                 <span className="font-mono text-xs font-bold text-ink">
                   {row.reference || row.id}
                 </span>
+              )
+            },
+            {
+              key: 'type',
+              header: 'Type',
+              render: (row: any) => (
+                <div>
+                  <div className="text-xs font-semibold text-ink">{row.receiptType === 'Goods Receipt' ? 'Goods Receipt' : 'Opening Balance'}</div>
+                  {row.receiptType === 'Goods Receipt' && <div className="text-[10px] text-body">{row.supplier} &middot; {row.deliveryNote}</div>}
+                </div>
               )
             },
             {

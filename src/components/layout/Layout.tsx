@@ -8,13 +8,16 @@ import {
   LayoutDashboard, Box, Tags, Layers, MapPin, Briefcase,
   PackageSearch, ClipboardList, ShieldAlert, Settings, Trash2,
   Menu, Globe, User, LogOut, ChevronRight, ArrowRightLeft,
-  Clock, Users, Upload, Sliders, History, Ruler, ScanBarcode
+  Clock, Users, Upload, Sliders, History, Ruler, ScanBarcode, Scale
 } from 'lucide-react';
 import { Role } from '../../types';
+import { NotificationBell } from './NotificationBell';
 
 export function Layout() {
   const { t, language, setLanguage } = useTranslation();
-  const { currentUser, employees, setCurrentUser } = usePPEStore();
+  const { currentUser, employees, setCurrentUser, stockBalances, issuances, runNotificationChecks } = usePPEStore();
+  // Runs on load and whenever stock or issuances change: the in-app stand-in for the nightly job.
+  React.useEffect(() => { runNotificationChecks(); }, [stockBalances, issuances]); // eslint-disable-line react-hooks/exhaustive-deps
   const [sidebarCollapsed, setSidebarCollapsed] = React.useState(false);
   // Phones (Store Keeper screens): the sidebar is a drawer opened from the header
   const [mobileNavOpen, setMobileNavOpen] = React.useState(false);
@@ -42,8 +45,9 @@ export function Layout() {
     { epic: 'Inventory & Stock', items: [
       { to: '/stock', icon: PackageSearch, label: t('stock'), roles: ['Admin', 'HSE Supervisor', 'Store Keeper'] },
       { to: '/stock/adjustments', icon: ClipboardList, label: t('adjustments'), roles: ['Admin', 'HSE Supervisor', 'Store Keeper'] },
+      { to: '/stock/count-variance', icon: Scale, label: 'Count Variance', roles: ['Admin', 'HSE Supervisor', 'Store Keeper'] },
       { to: '/stock/transfers', icon: ArrowRightLeft, label: 'Transfers', roles: ['Admin', 'HSE Supervisor', 'Store Keeper'] },
-      { to: '/stock/opening-balances', icon: ClipboardList, label: 'Opening Balances', roles: ['Admin', 'HSE Supervisor', 'Store Keeper'] },
+      { to: '/stock/opening-balances', icon: ClipboardList, label: 'Receipts & Opening Balances', roles: ['Admin', 'HSE Supervisor', 'Store Keeper'] },
       { to: '/serials', icon: ScanBarcode, label: t('serialNumbers'), roles: ['Admin', 'HSE Supervisor', 'Store Keeper'] },
     ]},
     { epic: 'Operations & Custody', items: [
@@ -154,6 +158,7 @@ export function Layout() {
               </div>
             </div>
 
+            <NotificationBell />
             <div className="flex items-center gap-2 min-w-0">
               <span className="hidden sm:inline text-[11px] font-bold text-body uppercase tracking-wider">Role</span>
               <select

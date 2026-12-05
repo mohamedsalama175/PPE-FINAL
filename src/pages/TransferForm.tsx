@@ -10,6 +10,12 @@ import { useToastStore } from '../store/toastStore';
 import { AlertTriangle, Info, ArrowRight } from 'lucide-react';
 import { SerialPicker } from '../components/serials/SerialPicker';
 
+/** BD-I464: colored type tag so the stock condition is visible before moving (New green, Used yellow). */
+function TypeTag({ condition }: { condition: string }) {
+  const cls = condition === 'New' ? 'bg-green-100 text-green-800 border-green-300' : condition === 'Used' ? 'bg-yellow-100 text-yellow-800 border-yellow-300' : 'bg-red-100 text-red-800 border-red-300';
+  return <span className={`inline-block mt-1.5 px-2 py-0.5 rounded border text-[10px] font-bold uppercase tracking-wider ${cls}`}>{condition}</span>;
+}
+
 export default function TransferForm() {
   const navigate = useNavigate();
   const { ppeItems, locations, batches, stockBalances, currentUser, transferStock, units } = usePPEStore();
@@ -137,6 +143,12 @@ export default function TransferForm() {
       return;
     }
 
+    // BD-I464: moving stock to a different type (New to Used) needs a confirmation naming both types.
+    if (fromLoc && toLoc && fromLoc.stockCondition !== toLoc.stockCondition) {
+      const ok = window.confirm(`This changes the stock type from ${fromLoc.stockCondition} (${fromLoc.name}) to ${toLoc.stockCondition} (${toLoc.name}). Continue?`);
+      if (!ok) return;
+    }
+
     const res = transferStock(
       formData.ppeItemId,
       formData.fromLocationId,
@@ -152,6 +164,7 @@ export default function TransferForm() {
       return;
     }
 
+    if (res.message) addToast(`Warning: ${res.message}`, 'info');
     addToast('Stock transferred successfully between warehouses (PPE-027).', 'success');
     navigate('/stock/transfers');
   };
@@ -209,10 +222,11 @@ export default function TransferForm() {
                 <option value="">Select Source Location...</option>
                 {sourceLocations.map(l => (
                   <option key={l.id} value={l.id}>
-                    {l.code} - {l.name} ({l.stockCondition})
+                    {l.code} - {l.name} [{l.stockCondition}]
                   </option>
                 ))}
               </Select>
+              {fromLoc && <TypeTag condition={fromLoc.stockCondition} />}
             </FormGroup>
 
             <FormGroup label="To Location (Destination) *">
@@ -224,10 +238,11 @@ export default function TransferForm() {
                 <option value="">Select Destination Location...</option>
                 {validDestinationLocations.map(l => (
                   <option key={l.id} value={l.id}>
-                    {l.code} - {l.name} ({l.stockCondition})
+                    {l.code} - {l.name} [{l.stockCondition}]
                   </option>
                 ))}
               </Select>
+              {toLoc && <TypeTag condition={toLoc.stockCondition} />}
             </FormGroup>
           </div>
         </FormSection>

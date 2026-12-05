@@ -248,6 +248,8 @@ async function runAllTests() {
     returnedLines: [
       { lineId: line1.id, quantity: 2, condition: 'good' }
     ],
+    storeKeeperSignature: 'data:image/png;base64,sk',
+    receiverSignature: 'data:image/png;base64,rcv',
     returnedBy: 'emp-1'
   });
   assert(ret1Res.success === true, 'Line 1 returned successfully');
@@ -266,6 +268,8 @@ async function runAllTests() {
     returnedLines: [
       { lineId: line2.id, quantity: 1, condition: 'damaged' }
     ],
+    storeKeeperSignature: 'data:image/png;base64,sk',
+    receiverSignature: 'data:image/png;base64,rcv',
     returnedBy: 'emp-1'
   });
   assert(ret2Res.success === true, 'Line 2 returned in damaged condition');
@@ -301,8 +305,8 @@ async function runAllTests() {
 
   // Attempt to transfer 1 more unit (exceeds capacity)
   const exceedCapacityRes = usePPEStore.getState().transferStock('ppe-1', 'loc-1', 'loc-4', 'B-26-001', 1, 'emp-1');
-  assert(exceedCapacityRes.success === false, 'Transfer blocked when destOnHand + transferQty exceeds capacity');
-  assert(exceedCapacityRes.message?.includes('capacity') === true, 'Error message explicitly reports capacity limit');
+  assert(exceedCapacityRes.success === true, 'Transfer over capacity is only a warning, not a block (BD-I464)');
+  assert(exceedCapacityRes.message?.includes('capacity') === true, 'The capacity warning is returned with the result');
 
   // --------------------------------------------------------------------------
   // TEST 15: Epics 1 to 4 Business Rules & Locking (PPE-001 to PPE-023)
@@ -458,7 +462,9 @@ async function runAllTests() {
     quantity: 1,
     batchNumber: 'B-26-001',
     issueDate: new Date().toISOString(),
-    replacesIssuanceId: initialIssuanceId,
+    replace: { issuanceId: initialIssuanceId, condition: 'good' },
+    storeKeeperSignature: 'data:image/png;base64,sk',
+    receiverSignature: 'data:image/png;base64,rcv',
     issuedBy: 'emp-1'
   });
   assert(replacementRes.success === true, 'Replacement issuance created');
@@ -502,7 +508,9 @@ async function runAllTests() {
 
   // Return remaining 3 units to close the issuance
   usePPEStore.getState().returnItem(multiIssId, 'good', true, 'emp-1', {
-    quantity: 3
+    quantity: 3,
+    storeKeeperSignature: 'data:image/png;base64,storekeeper-sig',
+    employeeSignature: 'data:image/png;base64,employee-sig'
   });
   const fullyReturnedIssuance = usePPEStore.getState().issuances.find(i => i.id === multiIssId)!;
   assert(fullyReturnedIssuance.status === 'returned', 'Issuance status transitioned to returned upon full return');

@@ -1,7 +1,7 @@
 import { describe, it, expect, beforeEach } from 'vitest';
 import {
   resetStore, store, loginAs, ADMIN, HSE, STORE_KEEPER, EMPLOYEE,
-  makeTrackedItem, stockIn, serialId, serial, onHand, lastAudit,
+  makeTrackedItem, stockIn, ensureBatch, serialId, serial, onHand, lastAudit, SIGS, LOAN_SIGS,
 } from '../test/storeTestUtils';
 import { normalizeSerial, parseSerialInput, validateSerialEntry } from '../lib/serials';
 import { serialOnHand } from './serialEngine';
@@ -98,6 +98,7 @@ describe('Epic 12: Serial Numbers', () => {
 
     it('Risk Category III: serials wait for approval, then register on approval', () => {
       const cat3 = makeTrackedItem('DET-III', 'III');
+      ensureBatch(cat3, 'loc-1', 'B-9'); // the batch must exist: Stock IN never creates one (BD-I516)
       const res = store().adjustStock({
         type: 'IN', reference: 'ADJ-IN-III', ppeItemId: cat3, locationId: 'loc-1', batchNumber: 'B-9',
         quantityDelta: 0, reasonCategory: 'Purchase Receipt', reason: 'Delivery', submittedBy: STORE_KEEPER,
@@ -194,7 +195,7 @@ describe('Epic 12: Serial Numbers', () => {
 
     it('return: the same unit goes back In Stock at the Used location', () => {
       const res = issue([serialId(item, 'SN-1')]);
-      const r = store().returnItem(res.id, 'good', true, STORE_KEEPER, { serialIds: [serialId(item, 'SN-1')] });
+      const r = store().returnItem(res.id, 'good', true, STORE_KEEPER, { ...SIGS, serialIds: [serialId(item, 'SN-1')] });
       expect(r.success).toBe(true);
       expect(serial(item, 'SN-1')).toMatchObject({ status: 'In Stock', locationId: 'loc-5', holderEmployeeId: undefined });
       expect(store().issuances.find(i => i.id === res.id)!.status).toBe('returned');
@@ -203,7 +204,7 @@ describe('Epic 12: Serial Numbers', () => {
 
     it('a damaged return is Scrapped automatically and never offered again', () => {
       const res = issue([serialId(item, 'SN-1')]);
-      expect(store().returnItem(res.id, 'damaged', true, STORE_KEEPER, { serialIds: [serialId(item, 'SN-1')] }).success).toBe(true);
+      expect(store().returnItem(res.id, 'damaged', true, STORE_KEEPER, { ...SIGS, serialIds: [serialId(item, 'SN-1')] }).success).toBe(true);
       expect(serial(item, 'SN-1')).toMatchObject({ status: 'Scrapped', locationId: 'loc-6' });
       const types = store().serialEvents.filter(e => e.serialUnitId === serialId(item, 'SN-1')).map(e => e.type);
       expect(types).toEqual(['Stock in', 'Issue', 'Return', 'Scrap']);
@@ -214,30 +215,30 @@ describe('Epic 12: Serial Numbers', () => {
     it('returning a serial the person does not hold is blocked and shows who holds it', () => {
       const a = issue([serialId(item, 'SN-1')], STORE_KEEPER, 'emp-4');
       issue([serialId(item, 'SN-2')], STORE_KEEPER, 'emp-5');
-      const r = store().returnItem(a.id, 'good', true, STORE_KEEPER, { serialIds: [serialId(item, 'SN-2')] });
+      const r = store().returnItem(a.id, 'good', true, STORE_KEEPER, { ...SIGS, serialIds: [serialId(item, 'SN-2')] });
       expect(r.success).toBe(false);
       expect(r.message).toMatch(/SN-2 is not held by this employee.*Issued to Omer Farooq \(EMP-005\)/);
       expect(serial(item, 'SN-2').status).toBe('Issued');
-      expect(store().returnItem(a.id, 'good', true, STORE_KEEPER, { serialIds: [serialId(item, 'SN-3')] }).message).toMatch(/In Stock at Main Warehouse/);
+      expect(store().returnItem(a.id, 'good', true, STORE_KEEPER, { ...SIGS, serialIds: [serialId(item, 'SN-3')] }).message).toMatch(/In Stock at Main Warehouse/);
     });
 
     it('loan and loan return: On Loan to the borrower, then back In Stock or Scrapped', () => {
       const loan = store().issueLoan({
-        holderName: 'Visitor V', holderType: 'Visitor', locationId: 'loc-1', expectedReturnDate: '2026-12-01',
+        holderName: 'Visitor V', holderType: 'Visitor', companyName: 'Visitor Co', contactNumber: '0100', hostEmployeeId: 'emp-2', ...LOAN_SIGS, locationId: 'loc-1', expectedReturnDate: '2026-12-01',
         items: [{ ppeItemId: item, quantity: 99, serialIds: [serialId(item, 'SN-1'), serialId(item, 'SN-2')] }], issuedBy: STORE_KEEPER,
       });
       expect(loan.success).toBe(true);
-      expect(serial(item, 'SN-1')).toMatchObject({ status: 'On Loan', holderName: 'Visitor V', holderIssuanceId: loan.id });
+      expect(serial(item, 'SN-1')).toMatchObject({ status: 'On Loan', holderName: 'Visitor V (Visitor Co)', holderIssuanceId: loan.id });
       const line = store().issuances.find(i => i.id === loan.id)!.lines![0];
       expect(line.quantity).toBe(2);
       expect(onHand(item, 'loc-1')).toBe(2);
 
       // a serial the borrower does not hold is refused
-      const wrong = store().returnLoan({ loanId: loan.id!, returnedBy: STORE_KEEPER, returnedLines: [{ lineId: line.id, quantity: 1, condition: 'good', serialIds: [serialId(item, 'SN-3')] }] });
+      const wrong = store().returnLoan({ loanId: loan.id!, returnedBy: STORE_KEEPER, ...LOAN_SIGS, returnedLines: [{ lineId: line.id, quantity: 1, condition: 'good', serialIds: [serialId(item, 'SN-3')] }] });
       expect(wrong.message).toMatch(/SN-3 is not held by this borrower.*In Stock/);
 
-      expect(store().returnLoan({ loanId: loan.id!, returnedBy: STORE_KEEPER, returnedLines: [{ lineId: line.id, quantity: 1, condition: 'good', serialIds: [serialId(item, 'SN-1')] }] }).success).toBe(true);
-      expect(store().returnLoan({ loanId: loan.id!, returnedBy: STORE_KEEPER, returnedLines: [{ lineId: line.id, quantity: 1, condition: 'damaged', serialIds: [serialId(item, 'SN-2')] }] }).success).toBe(true);
+      expect(store().returnLoan({ loanId: loan.id!, returnedBy: STORE_KEEPER, ...LOAN_SIGS, returnedLines: [{ lineId: line.id, quantity: 1, condition: 'good', serialIds: [serialId(item, 'SN-1')] }] }).success).toBe(true);
+      expect(store().returnLoan({ loanId: loan.id!, returnedBy: STORE_KEEPER, ...LOAN_SIGS, returnedLines: [{ lineId: line.id, quantity: 1, condition: 'damaged', serialIds: [serialId(item, 'SN-2')] }] }).success).toBe(true);
       expect(serial(item, 'SN-1')).toMatchObject({ status: 'In Stock', locationId: 'loc-5' });
       expect(serial(item, 'SN-2')).toMatchObject({ status: 'Scrapped', locationId: 'loc-6' });
       expect(store().issuances.find(i => i.id === loan.id)!.status).toBe('returned');

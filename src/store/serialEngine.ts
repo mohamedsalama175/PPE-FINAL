@@ -80,7 +80,7 @@ export interface MoveParams {
   /** What each unit must look like now. */
   expect: { status: SerialStatus; locationId?: string; holderIssuanceId?: string };
   /** What each unit becomes. `locationId: undefined` means it leaves stock. */
-  to: { status: SerialStatus; locationId?: string; holderEmployeeId?: string; holderName?: string; holderIssuanceId?: string };
+  to: { status: SerialStatus; locationId?: string; holderEmployeeId?: string; holderName?: string; holderIssuanceId?: string; remainingLifespanDays?: number };
   /** One or more events written per unit, in order (e.g. Loan return then Scrap). */
   eventTypes: SerialEventType[];
   userId: string;
@@ -143,6 +143,8 @@ export function moveSerialUnits(
       holderEmployeeId: params.to.holderEmployeeId,
       holderName: params.to.holderName,
       holderIssuanceId: params.to.holderIssuanceId,
+      // a unit keeps what it had unless the move says how much life is left
+      remainingLifespanDays: params.to.remainingLifespanDays ?? before.remainingLifespanDays,
       updatedAt: now,
       updatedBy: params.userId,
     };

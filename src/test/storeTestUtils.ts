@@ -1,4 +1,4 @@
-import { usePPEStore, AppState } from '../store/useStore';
+﻿import { usePPEStore, AppState } from '../store/useStore';
 import { Employee } from '../types';
 
 // Snapshot of the store exactly as the app starts (seed data, PPE-056 units already seeded).
@@ -23,6 +23,9 @@ export const ADMIN = 'emp-1';
 export const HSE = 'emp-2';
 export const STORE_KEEPER = 'emp-8'; // assigned to loc-1, loc-2, loc-5, loc-6
 export const EMPLOYEE = 'emp-4';
+/** Both signatures every return and loan now needs (BD-I471, BD-I472). */
+export const SIGS = { storeKeeperSignature: 'data:image/png;base64,sk', employeeSignature: 'data:image/png;base64,emp' };
+export const LOAN_SIGS = { storeKeeperSignature: 'data:image/png;base64,sk', receiverSignature: 'data:image/png;base64,rcv' };
 
 export function auditActions(): string[] {
   return store().auditLogs.map(l => `${l.action}:${l.objectReference}`);
@@ -62,7 +65,21 @@ export function makeTrackedItem(code = 'RADIO-01', riskCategory: 'I' | 'II' | 'I
 }
 
 /** Stock IN serials for an item at a location (applied immediately). */
+export function ensureBatch(ppeItemId: string, locationId: string, batchNumber: string) {
+  // Stock IN adds to an existing batch only (BD-I516): a Goods Receipt creates it.
+  if (!store().batches.some(b => b.batchNumber === batchNumber && b.ppeItemId === ppeItemId && b.locationId === locationId)) {
+    usePPEStore.setState(s => ({
+      batches: [...s.batches, {
+        id: `batch-${ppeItemId}-${locationId}-${batchNumber}`, batchNumber, ppeItemId, locationId, quantity: 0, availableQty: 0,
+        expiryDate: '2030-01-01', status: 'Active' as const, createdAt: new Date().toISOString(),
+      }],
+    }));
+  }
+}
+
+/** Stock IN serials for an item at a location (applied immediately). */
 export function stockIn(ppeItemId: string, locationId: string, serialNumbers: string[], batchNumber = 'B-TEST-1') {
+  ensureBatch(ppeItemId, locationId, batchNumber);
   return store().adjustStock({
     type: 'IN',
     reference: `ADJ-IN-${Math.random().toString(36).slice(2, 7)}`,

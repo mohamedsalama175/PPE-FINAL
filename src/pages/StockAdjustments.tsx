@@ -37,8 +37,15 @@ export default function StockAdjustments() {
     }).sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
   }, [stockAdjustments, isStoreKeeper, myLocations, statusFilter]);
 
-  const handleReview = (id: string, status: 'approved' | 'rejected') => {
-    reviewAdjustment(id, status, currentUser.id);
+  const handleReview = (a: StockAdjustment, status: 'approved' | 'rejected') => {
+    // A count needs a reason to be rejected (BD-I518).
+    let reason: string | undefined;
+    if (status === 'rejected' && a.type === 'COUNT') {
+      reason = window.prompt('Reason for rejecting this count (at least 10 characters):') || '';
+      if (!reason) return;
+    }
+    const res = reviewAdjustment(a.id, status, currentUser.id, reason);
+    if (!res.success) { addToast(res.message || 'Could not review the adjustment.', 'error'); return; }
     addToast(`Adjustment ${status}.`, 'success');
   };
 
@@ -48,7 +55,7 @@ export default function StockAdjustments() {
     <div>
       <PageHeader 
         title={t('adjustments')} 
-        action={<Button onClick={() => navigate('/stock/adjustments/new')}><Plus className="w-4 h-4 mr-2" /> New Adjustment</Button>} 
+        action={<div className="flex gap-2"><Button variant="secondary" onClick={() => navigate('/stock/count-variance')}>Count Variance Report</Button><Button onClick={() => navigate('/stock/adjustments/new')}><Plus className="w-4 h-4 mr-2" /> New Adjustment</Button></div>} 
       />
       
       <FilterBar>
@@ -70,7 +77,7 @@ export default function StockAdjustments() {
           { key: 'date', header: 'Date', render: (a) => format(new Date(a.createdAt), 'MMM d, yyyy') },
           { key: 'type', header: 'Type', render: (a) => (
             <StatusBadge 
-              status={a.type === 'IN' ? 'success' : 'error'} 
+              status={a.type === 'IN' ? 'success' : a.type === 'COUNT' ? 'warning' : 'error'} 
               label={a.type} 
               icon={false}
             />
@@ -85,9 +92,12 @@ export default function StockAdjustments() {
           }},
           { key: 'batch', header: 'Batch', render: (a) => a.batchNumber },
           { key: 'qty', header: 'Delta', render: (a) => (
-            <span className={a.quantityDelta > 0 ? 'text-safety-green font-medium' : 'text-safety-red font-medium'}>
-              {a.quantityDelta > 0 ? '+' : ''}{a.quantityDelta} {getUnitSymbol(a.ppeItemId)}
-            </span>
+            <div>
+              <span className={a.quantityDelta > 0 ? 'text-safety-green font-medium' : 'text-safety-red font-medium'}>
+                {a.quantityDelta > 0 ? '+' : ''}{a.quantityDelta} {getUnitSymbol(a.ppeItemId)}
+              </span>
+              {a.type === 'COUNT' && <div className="text-[10px] text-body">System {a.systemQty} &rarr; Counted {a.countedQty}</div>}
+            </div>
           )},
           { key: 'reason', header: 'Reason', render: (a) => (
             <div>
@@ -105,8 +115,8 @@ export default function StockAdjustments() {
             if (a.status === 'pending' && canApprove) {
               return (
                 <div className="flex justify-end gap-2">
-                  <Button variant="secondary" size="sm" onClick={() => handleReview(a.id, 'rejected')}>{t('reject')}</Button>
-                  <Button variant="primary" size="sm" onClick={() => handleReview(a.id, 'approved')}>{t('approve')}</Button>
+                  <Button variant="secondary" size="sm" onClick={() => handleReview(a, 'rejected')}>{t('reject')}</Button>
+                  <Button variant="primary" size="sm" onClick={() => handleReview(a, 'approved')}>{t('approve')}</Button>
                 </div>
               )
             }

@@ -34,7 +34,8 @@ export default function StockAdjustmentForm() {
 
   const addToast = useToastStore(s => s.addToast);
 
-  const [type, setType] = React.useState<'IN' | 'OUT'>('IN');
+  const [type, setType] = React.useState<'IN' | 'OUT' | 'COUNT'>('IN');
+  const [countedQty, setCountedQty] = React.useState<number | ''>('');
   
   const [formData, setFormData] = React.useState<Partial<StockAdjustment>>({
     type: 'IN',
@@ -85,11 +86,18 @@ export default function StockAdjustmentForm() {
     return batches.filter(b => b.ppeItemId === formData.ppeItemId && b.locationId === formData.locationId && b.availableQty > 0);
   }, [type, formData.ppeItemId, formData.locationId, batches]);
 
+  const isDisposed = type === 'OUT' && formData.reasonCategory === 'Disposed';
+
   // For Stock IN: existing batches of this item at this location (if adding to existing)
   const existingBatchesAtLoc = React.useMemo(() => {
-    if (type !== 'IN' || !formData.ppeItemId || !formData.locationId) return [];
+    if (type === 'OUT' || !formData.ppeItemId || !formData.locationId) return [];
     return batches.filter(b => b.ppeItemId === formData.ppeItemId && b.locationId === formData.locationId);
   }, [type, formData.ppeItemId, formData.locationId, batches]);
+
+  // BD-I518: System quantity of the picked batch (available + quarantined), Counted and the difference
+  const countBatch = type === 'COUNT' ? batches.find(b => b.batchNumber === formData.batchNumber && b.ppeItemId === formData.ppeItemId && b.locationId === formData.locationId) : undefined;
+  const systemQty = countBatch ? countBatch.availableQty + (countBatch.quarantinedQty || 0) : 0;
+  const countDiff = countedQty === '' || !countBatch ? 0 : Number(countedQty) - systemQty;
 
   // Capacity Warning for Stock IN (PPE-025)
   const isOverCapacity = React.useMemo(() => {
@@ -123,6 +131,23 @@ export default function StockAdjustmentForm() {
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
+
+    // BD-I518: a count always goes to approval, it never posts directly.
+    if (type === 'COUNT') {
+      if (!formData.ppeItemId || !formData.locationId || !formData.batchNumber || countedQty === '') { addToast('Pick the item, batch and enter the counted quantity.', 'error'); return; }
+      if (countDiff === 0) { addToast('Counted equals System: nothing to adjust.', 'error'); return; }
+      if ((formData.reason || '').trim().length < 10) { addToast('Reason detail must be at least 10 characters.', 'error'); return; }
+      const reference = `ADJ-CNT-PPE-${new Date().getFullYear()}-${Date.now().toString().slice(-5)}`;
+      const res = adjustStock({
+        ...formData, type: 'COUNT', reference, countedQty: Number(countedQty), quantityDelta: countDiff, status: 'pending', submittedBy: currentUser.id,
+        ...(tracked ? (countDiff > 0 ? { serialNumbers } : { serialIds }) : {}),
+      } as StockAdjustment);
+      if (!res.success) { addToast(res.message || 'Could not submit the count.', 'error'); return; }
+      addToast(`Count submitted for approval (${reference}). Stock changes only after it is approved.`, 'info');
+      navigate('/stock/adjustments');
+      return;
+    }
+
     if (tracked) {
       if (type === 'IN') {
         const errs = validateNewSerials(formData.ppeItemId!, serialNumbers);
@@ -138,7 +163,7 @@ export default function StockAdjustmentForm() {
       }
     }
     const quantityDelta = tracked ? qty : formData.quantityDelta;
-    if (!formData.ppeItemId || !formData.locationId || !quantityDelta || !formData.batchNumber || !formData.reasonCategory) {
+    if (!formData.ppeItemId || !formData.locationId || !quantityDelta || (!formData.batchNumber && !isDisposed) || !formData.reasonCategory) {
       addToast('Please fill all required fields.', 'error');
       return;
     }
@@ -167,7 +192,7 @@ export default function StockAdjustmentForm() {
       }
     }
 
-    if (type === 'OUT') {
+    if (type === 'OUT' && !isDisposed) {
       const selectedBatch = batches.find(b => b.batchNumber === formData.batchNumber && b.ppeItemId === formData.ppeItemId && b.locationId === formData.locationId);
       if (!selectedBatch) {
          addToast('Invalid batch selected.', 'error');
@@ -210,8 +235,8 @@ export default function StockAdjustmentForm() {
   return (
     <div className="max-w-3xl space-y-6 pb-20">
       <PageHeader 
-        title={type === 'IN' ? 'Record Stock IN (PPE-025)' : 'Record Stock OUT (PPE-026)'}
-        subtitle="Document receipts, counts, quarantines, damages, and inventory corrections"
+        title={type === 'IN' ? 'Record Stock IN (BD-I516)' : type === 'OUT' ? 'Record Stock OUT (BD-I517)' : 'Stock Count Adjustment (BD-I518)'}
+        subtitle="Stock IN adds to an existing batch, Stock OUT removes by reason, a count corrects a batch after approval"
         onBack={() => navigate('/stock/adjustments')}
       />
       
@@ -234,6 +259,15 @@ export default function StockAdjustmentForm() {
           onClick={() => setType('OUT')}
         >
           Stock OUT (PPE-026)
+        </button>
+        <button
+          type="button"
+          className={`px-6 py-2 text-xs font-bold uppercase tracking-wider rounded-md transition-colors cursor-pointer ${
+            type === 'COUNT' ? 'bg-canvas text-accent shadow-sm border border-border' : 'text-body hover:bg-canvas/50'
+          }`}
+          onClick={() => setType('COUNT')}
+        >
+          Stock Count
         </button>
       </div>
 
@@ -263,7 +297,7 @@ export default function StockAdjustmentForm() {
                 required
               >
                 <option value="">Select Location...</option>
-                {myLocations.filter(l => type === 'OUT' || l.stockCondition !== 'Scrap').map(l => (
+                {myLocations.filter(l => type === 'OUT' || (l.stockCondition !== 'Scrap' && l.locationType !== 'Scrap')).map(l => (
                   <option key={l.id} value={l.id}>
                     {l.code} - {l.name} ({l.stockCondition})
                   </option>
@@ -306,30 +340,24 @@ export default function StockAdjustmentForm() {
           )}
 
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 mt-4">
-            {type === 'IN' ? (
-              <FormGroup label="Batch Number *">
-                <div className="space-y-1.5">
-                  <Input 
-                    value={formData.batchNumber} 
-                    onChange={e => setFormData({...formData, batchNumber: e.target.value})} 
-                    placeholder="e.g. BATCH-2026-0044" 
-                    required 
-                  />
-                  {existingBatchesAtLoc.length > 0 && (
-                    <p className="text-[11px] text-body">
-                      Or select existing: {existingBatchesAtLoc.map(b => (
-                        <button 
-                          key={b.id} 
-                          type="button" 
-                          onClick={() => setFormData(prev => ({ ...prev, batchNumber: b.batchNumber }))}
-                          className="underline text-accent mr-2 cursor-pointer"
-                        >
-                          {b.batchNumber}
-                        </button>
-                      ))}
-                    </p>
-                  )}
-                </div>
+            {type !== 'OUT' ? (
+              <FormGroup label="Batch *">
+                <Select value={formData.batchNumber || ''} onChange={e => setFormData({ ...formData, batchNumber: e.target.value })} required>
+                  <option value="">Select an existing batch...</option>
+                  {existingBatchesAtLoc.map(b => (
+                    <option key={b.id} value={b.batchNumber}>
+                      {b.batchNumber} · exp {String(b.expiryDate).slice(0, 7)} · qty {b.availableQty + (b.quarantinedQty || 0)}
+                    </option>
+                  ))}
+                </Select>
+                <p className="text-[11px] text-body mt-1">Only existing batches. A new batch comes from a Goods Receipt.</p>
+                {formData.ppeItemId && formData.locationId && existingBatchesAtLoc.length === 0 && (
+                  <p className="text-xs text-safety-red mt-1">No batch of this item at this location: record a Goods Receipt first.</p>
+                )}
+              </FormGroup>
+            ) : isDisposed ? (
+              <FormGroup label="Batch">
+                <div className="input-base bg-canvas text-xs text-body">Not needed: stock leaves the Scrap location.</div>
               </FormGroup>
             ) : (
               <FormGroup label="Available Batch *">
@@ -351,7 +379,11 @@ export default function StockAdjustmentForm() {
               </FormGroup>
             )}
 
-            {tracked ? (
+            {type === 'COUNT' ? (
+              <FormGroup label="Counted Quantity *">
+                <Input type="number" min="0" value={countedQty} onChange={e => setCountedQty(e.target.value === '' ? '' : Math.max(0, parseInt(e.target.value, 10) || 0))} required />
+              </FormGroup>
+            ) : tracked ? (
               <FormGroup label={`${t('quantity')}`}>
                 <div className="input-base bg-canvas font-semibold" aria-live="polite">{qty} {unitSymbol}</div>
                 <p className="text-[11px] text-body mt-1">= {type === 'IN' ? t('serialsEntered') : t('serialsPicked')}</p>
@@ -369,6 +401,26 @@ export default function StockAdjustmentForm() {
             )}
           </div>
 
+          {type === 'COUNT' && countBatch && (
+            <div className="mt-4 grid grid-cols-3 gap-3 text-center text-xs">
+              <div className="p-3 border border-border rounded bg-canvas"><div className="text-[10px] font-bold uppercase text-body">System</div><div className="text-lg font-bold text-ink">{systemQty}</div></div>
+              <div className="p-3 border border-border rounded bg-canvas"><div className="text-[10px] font-bold uppercase text-body">Counted</div><div className="text-lg font-bold text-ink">{countedQty === '' ? '-' : countedQty}</div></div>
+              <div className="p-3 border border-border rounded bg-canvas"><div className="text-[10px] font-bold uppercase text-body">Difference</div><div className={`text-lg font-bold ${countDiff < 0 ? 'text-safety-red' : countDiff > 0 ? 'text-safety-green' : 'text-body'}`}>{countDiff > 0 ? '+' : ''}{countDiff}</div></div>
+            </div>
+          )}
+          {type === 'COUNT' && tracked && countDiff > 0 && (
+            <div className="mt-4">
+              <FormGroup label={`Add ${countDiff} serial number(s) *`} htmlFor="serial-entry">
+                <SerialEntryBox id="serial-entry" ppeItemId={formData.ppeItemId!} value={serialNumbers} onChange={setSerialNumbers} />
+              </FormGroup>
+            </div>
+          )}
+          {type === 'COUNT' && tracked && countDiff < 0 && (
+            <div className="mt-4">
+              <SerialPicker ppeItemId={formData.ppeItemId!} locationId={formData.locationId} batchNumber={formData.batchNumber} value={serialIds} onChange={setSerialIds} required={-countDiff} label={`Pick ${-countDiff} serial number(s) to remove`} />
+            </div>
+          )}
+
           {/* PPE-057: serial entry on Stock IN / PPE-058: serial pick on Stock OUT */}
           {tracked && type === 'IN' && formData.ppeItemId && (
             <div className="mt-4">
@@ -383,45 +435,21 @@ export default function StockAdjustmentForm() {
             </div>
           )}
 
-          {/* PPE-025: Optional Manufacturer Expiry Date & Supplier Delivery Note */}
-          {type === 'IN' && (
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 mt-4">
-              <FormGroup label="Manufacturer Expiry Date (Optional)">
-                <Input 
-                  type="date"
-                  min={new Date().toISOString().split('T')[0]}
-                  value={formData.manufacturerExpiryDate || ''}
-                  onChange={e => setFormData({...formData, manufacturerExpiryDate: e.target.value})}
-                />
-              </FormGroup>
-
-              <FormGroup label="Supplier / Delivery Note (Optional)">
-                <Input 
-                  placeholder="e.g. ABC Safety / DN-4471"
-                  value={formData.supplierDeliveryNote || ''}
-                  onChange={e => setFormData({...formData, supplierDeliveryNote: e.target.value})}
-                />
-              </FormGroup>
+          {/* PPE-026: Destination Scrap Location when Damaged or Written Off */}
+          {type === 'OUT' && (formData.reasonCategory === 'Damaged in Store' || formData.reasonCategory === 'Expired') && (
+            <div className="mt-4 p-3 bg-canvas border border-border rounded text-xs text-body">
+              The quantity moves to the Scrap location of this site and is marked Scrapped (Rule G6). If the site has no Scrap location, ask an Admin to set one up.
             </div>
           )}
-
-          {/* PPE-026: Destination Scrap Location when Damaged or Written Off */}
-          {type === 'OUT' && (formData.reasonCategory === 'Damaged in Store' || formData.reasonCategory === 'Written Off') && (
-            <div className="mt-4 p-3 bg-canvas border border-border rounded">
-              <FormGroup label="Move Damaged Stock to Scrap Location (Optional)">
-                <Select 
-                  value={formData.destinationLocationId || ''} 
-                  onChange={e => setFormData({...formData, destinationLocationId: e.target.value})}
-                >
-                  <option value="">Deduct Without Moving to Scrap</option>
-                  {scrapLocations.map(sl => (
-                    <option key={sl.id} value={sl.id}>{sl.code} - {sl.name} (Scrap)</option>
-                  ))}
-                </Select>
-                <p className="text-[11px] text-body mt-1">
-                  Selecting a Scrap location will automatically transfer and register an auto-scrap entry per Rule G6.
-                </p>
-              </FormGroup>
+          {type === 'OUT' && (formData.reasonCategory === 'Lost or Stolen' || formData.reasonCategory === 'Written Off') && (
+            <div className="mt-4 p-3 bg-canvas border border-border rounded text-xs text-body">The item is gone: it leaves stock with no Scrap movement.</div>
+          )}
+          {type === 'OUT' && isDisposed && (
+            <div className="mt-4 p-3 bg-canvas border border-border rounded text-xs text-body">Physical disposal: removes the quantity from this Scrap location for good.</div>
+          )}
+          {type === 'COUNT' && (
+            <div className="mt-4 p-3 bg-amber-50 border border-amber-200 rounded text-xs text-amber-900 font-semibold">
+              Every count goes to Pending Approval. The batch is set to the counted quantity only after it is approved. If stock moves meanwhile, a new count is needed.
             </div>
           )}
 
@@ -445,18 +473,20 @@ export default function StockAdjustmentForm() {
                 <option value="">Select Reason Category...</option>
                 {type === 'IN' ? (
                   <>
-                    <option value="Purchase Receipt">Purchase Receipt</option>
-                    <option value="Stock Count Correction">Stock Count Correction</option>
-                    <option value="Manual Correction">Manual Correction</option>
+                    <option value="Found in Store">Found in Store</option>
+                    <option value="Supplier Top-up">Supplier Top-up</option>
                     <option value="Other">Other</option>
                   </>
+                ) : type === 'COUNT' ? (
+                  <option value="Stock Count">Stock Count</option>
                 ) : (
                   <>
                     <option value="Damaged in Store">Damaged in Store</option>
-                    <option value="Written Off">Written Off</option>
                     <option value="Expired">Expired</option>
                     {!tracked && <option value="Quarantined">Quarantined</option>}
-                    <option value="Stolen">Stolen</option>
+                    <option value="Lost or Stolen">Lost or Stolen</option>
+                    <option value="Written Off">Written Off</option>
+                    <option value="Disposed">Disposed (from a Scrap location)</option>
                     <option value="Other">Other</option>
                   </>
                 )}
@@ -476,7 +506,7 @@ export default function StockAdjustmentForm() {
         
         <div className="pt-4 flex justify-end gap-3 border-t border-border">
           <Button type="button" variant="ghost" onClick={() => navigate('/stock/adjustments')}>Cancel</Button>
-          <Button type="submit">Submit Adjustment</Button>
+          <Button type="submit">{type === 'COUNT' ? 'Submit Count for Approval' : 'Submit Adjustment'}</Button>
         </div>
       </form>
     </div>

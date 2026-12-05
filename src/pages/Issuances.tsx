@@ -14,7 +14,7 @@ import { SignatureModal } from '../components/ui/SignatureModal';
 import { useToastStore } from '../store/toastStore';
 import { ShieldAlert, Plus, CornerDownLeft, X, Clock, AlertTriangle } from 'lucide-react';
 import { format, differenceInDays } from 'date-fns';
-import { useNavigate } from 'react-router-dom';
+import { useNavigate, useSearchParams } from 'react-router-dom';
 import { Issuance } from '../types';
 import { SerialPicker } from '../components/serials/SerialPicker';
 
@@ -41,6 +41,24 @@ export default function Issuances({ openLoansOnly = false }: { openLoansOnly?: b
   const myLocations = React.useMemo(() => {
     return isStoreKeeper ? usePPEStore.getState().locations.filter(l => l.assignedStoreKeeperIds.includes(currentUser.id)).map(l => l.id) : [];
   }, [currentUser.id, isStoreKeeper]);
+
+  // The employee screen links here (?return=<id>) so every return goes through the same form and both signatures.
+  const [searchParams, setSearchParams] = useSearchParams();
+  const returnParam = searchParams.get('return');
+  React.useEffect(() => {
+    if (!returnParam) return;
+    const target = usePPEStore.getState().issuances.find(i => i.id === returnParam);
+    if (target && (target.status === 'issued' || target.status === 'partially_returned') && !target.isLoan) {
+      setReturnModal({ isOpen: true, issuanceId: target.id, maxQty: target.quantity });
+      setReturnQty(target.quantity);
+      setReturnCondition('good');
+      setPhysicalReceipt(true);
+      setStoreKeeperSignature('');
+      setEmployeeSignature('');
+      setReturnSerialIds([]);
+    }
+    setSearchParams({}, { replace: true });
+  }, [returnParam]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const filteredIssuances = React.useMemo(() => {
     return issuances.filter(i => {
@@ -78,6 +96,10 @@ export default function Issuances({ openLoansOnly = false }: { openLoansOnly?: b
     const tracked = !!target?.serialIds?.length;
     if (tracked && returnSerialIds.length === 0) {
       addToast('Pick or scan the returned serial numbers.', 'error');
+      return;
+    }
+    if (!storeKeeperSignature || !employeeSignature) {
+      addToast('Both signatures (Store Keeper and employee) are required, also for Lost.', 'error');
       return;
     }
 
@@ -136,7 +158,10 @@ export default function Issuances({ openLoansOnly = false }: { openLoansOnly?: b
           <Select value={statusFilter} onChange={e => setStatusFilter(e.target.value)} className="w-48">
             <option value="all">All Statuses</option>
             <option value="issued">Issued</option>
+            <option value="partially_returned">Partly returned</option>
             <option value="returned">Returned</option>
+            <option value="replaced">Replaced</option>
+            <option value="lost">Lost</option>
             <option value="scrapped">Scrapped</option>
           </Select>
         )}
@@ -225,8 +250,8 @@ export default function Issuances({ openLoansOnly = false }: { openLoansOnly?: b
             const isOverdue = d && new Date(d) < new Date() && i.status === 'issued';
             return (
               <StatusBadge
-                status={isOverdue ? 'error' : i.status === 'issued' ? 'info' : 'success'}
-                label={isOverdue ? 'Overdue' : i.status}
+                status={isOverdue ? 'error' : i.status === 'issued' ? 'info' : i.status === 'lost' ? 'warning' : 'success'}
+                label={isOverdue ? 'Overdue' : i.status === 'lost' ? 'Lost' : i.status === 'partially_returned' ? 'Partly returned' : i.status}
               />
             );
           }},
@@ -364,7 +389,7 @@ export default function Issuances({ openLoansOnly = false }: { openLoansOnly?: b
                 <Button type="button" variant="ghost" size="sm" onClick={() => setReturnModal({ isOpen: false, issuanceId: null, maxQty: 1 })}>
                   Cancel
                 </Button>
-                <Button type="submit" size="sm" disabled={(returnCondition === 'damaged' || returnCondition === 'worn_out') && !physicalReceipt}>
+                <Button type="submit" size="sm" disabled={((returnCondition === 'damaged' || returnCondition === 'worn_out') && !physicalReceipt) || !storeKeeperSignature || !employeeSignature}>
                   Complete Return
                 </Button>
               </div>

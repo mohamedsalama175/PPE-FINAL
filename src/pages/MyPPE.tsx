@@ -12,7 +12,7 @@ export default function MyPPE() {
   const { currentUser, issuances, ppeItems } = usePPEStore();
 
   const myIssuances = React.useMemo(() => {
-    return issuances.filter(i => i.employeeId === currentUser.id && i.status === 'issued');
+    return issuances.filter(i => i.employeeId === currentUser.id && (i.status === 'issued' || i.status === 'partially_returned'));
   }, [issuances, currentUser.id]);
 
   return (

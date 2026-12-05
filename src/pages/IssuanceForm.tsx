@@ -46,6 +46,21 @@ export default function IssuanceForm() {
   const [issuanceError, setIssuanceError] = React.useState('');
   const [activeSigner, setActiveSigner] = React.useState<'receiver' | 'storeKeeper' | null>(null);
 
+  // BD-I467 Replace: hand back one item the employee still holds while issuing the new one, one pair of signatures.
+  const [replaceCondition, setReplaceCondition] = React.useState<'good' | 'damaged' | 'worn_out' | 'lost'>('good');
+  const [replaceReceipt, setReplaceReceipt] = React.useState(true);
+  const heldItems = React.useMemo(
+    () => issuances.filter(i => i.employeeId === formData.employeeId && !i.isLoan && (i.status === 'issued' || i.status === 'partially_returned')),
+    [issuances, formData.employeeId]
+  );
+  React.useEffect(() => {
+    if (formData.replacesIssuanceId && !heldItems.some(h => h.id === formData.replacesIssuanceId)) {
+      setFormData(prev => ({ ...prev, replacesIssuanceId: '' }));
+    }
+  }, [heldItems]);
+  const replacedIssuance = heldItems.find(h => h.id === formData.replacesIssuanceId);
+  const damagedOrWorn = replaceCondition === 'damaged' || replaceCondition === 'worn_out';
+
   const selectedItem = React.useMemo(() => ppeItems.find(p => p.id === formData.ppeItemId), [ppeItems, formData.ppeItemId]);
   const selectedEmployee = React.useMemo(() => employees.find(e => e.id === formData.employeeId), [employees, formData.employeeId]);
 
@@ -124,6 +139,10 @@ export default function IssuanceForm() {
       addToast('Both digital signatures (Store Keeper & Receiver) are mandatory.', 'error');
       return;
     }
+    if (replacedIssuance && damagedOrWorn && !replaceReceipt) {
+      addToast('Confirm you physically received the old item (Damaged / Worn Out).', 'error');
+      return;
+    }
 
     const res = issueItem({
       employeeId: formData.employeeId,
@@ -133,7 +152,9 @@ export default function IssuanceForm() {
       batchNumber: tracked ? undefined : formData.batchNumber,
       serialIds: tracked ? serialIds : undefined,
       variantKey: formData.variantKey,
-      replacesIssuanceId: formData.replacesIssuanceId || undefined,
+      replace: replacedIssuance
+        ? { issuanceId: replacedIssuance.id, condition: replaceCondition, physicalReceiptConfirmed: replaceCondition === 'lost' ? false : replaceReceipt }
+        : undefined,
       issueDate: new Date().toISOString(),
       storeKeeperSignature: formData.storeKeeperSignature,
       receiverSignature: formData.receiverSignature,
@@ -145,7 +166,7 @@ export default function IssuanceForm() {
       return;
     }
     if (res.success) {
-      addToast(formData.replacesIssuanceId ? 'Replacement PPE successfully issued. Prior issuance marked Replaced (PPE-034).' : 'PPE successfully issued with digital audit signatures.', 'success');
+      addToast(replacedIssuance ? 'Replacement issued. The old item was returned and linked to the new one (BD-I467).' : 'PPE successfully issued with digital audit signatures.', 'success');
       navigate('/issuances');
     }
   };
@@ -160,7 +181,7 @@ export default function IssuanceForm() {
 
       {priorIssuance && (
         <div className="p-3 bg-blue-50 border border-blue-200 text-blue-900 rounded text-xs font-semibold flex items-center justify-between">
-          <span>Replacing Active Issuance: <strong>{priorIssuance.reference || priorIssuance.id}</strong> (Prior issuance will be marked 'Replaced' and ceases to be active per PPE-034).</span>
+          <span>Replacing Active Issuance: <strong>{priorIssuance.reference || priorIssuance.id}</strong>. Set the old item's condition below; return and issue are saved together with one pair of signatures.</span>
         </div>
       )}
 
@@ -253,8 +274,44 @@ export default function IssuanceForm() {
           )}
         </FormSection>
 
+        {/* BD-I467 Replace: shows the employee's current items */}
+        <FormSection title="Replace an Item the Employee Holds (optional)" description="Pick the old item and its condition. It is returned by the same rules as a return (Good to Used as Reused, Damaged / Worn Out scrapped, Lost closed with no stock movement). If the new item is out of stock nothing changes.">
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+            <FormGroup label="Replaces (old item)">
+              <Select value={formData.replacesIssuanceId} onChange={e => setFormData({ ...formData, replacesIssuanceId: e.target.value })}>
+                <option value="">No replacement: plain issue</option>
+                {heldItems.map(h => {
+                  const p = ppeItems.find(x => x.id === h.ppeItemId);
+                  return (
+                    <option key={h.id} value={h.id}>
+                      {(p?.name || h.ppeItemId)} · {h.quantity} · issued {format(new Date(h.issueDate), 'dd-MMM-yyyy')} · {h.reference || h.id}
+                    </option>
+                  );
+                })}
+              </Select>
+            </FormGroup>
+            {replacedIssuance && (
+              <FormGroup label="Old item condition *">
+                <Select value={replaceCondition} onChange={e => setReplaceCondition(e.target.value as typeof replaceCondition)}>
+                  <option value="good">Good (to Used, Reused)</option>
+                  <option value="damaged">Damaged (scrapped)</option>
+                  <option value="worn_out">Worn Out (scrapped)</option>
+                  <option value="lost">Lost (closed, no stock movement)</option>
+                </Select>
+              </FormGroup>
+            )}
+          </div>
+          {replacedIssuance && damagedOrWorn && (
+            <label className="mt-3 flex items-center gap-2 text-xs font-semibold text-ink cursor-pointer">
+              <input type="checkbox" checked={replaceReceipt} onChange={e => setReplaceReceipt(e.target.checked)} className="rounded border-border w-4 h-4" />
+              I physically received the old item back *
+            </label>
+          )}
+          {heldItems.length === 0 && <p className="mt-2 text-[11px] text-body">This employee holds no active items.</p>}
+        </FormSection>
+
         {/* Digital Signatures Pad */}
-        <FormSection title="Dual Digital Signatures" description="Capture digital signatures for the Store Keeper and the recipient Employee.">
+        <FormSection title="Dual Digital Signatures" description={replacedIssuance ? 'One pair of signatures covers the return and the issue.' : 'Capture digital signatures for the Store Keeper and the recipient Employee.'}>
           <div className="grid grid-cols-2 gap-6">
             {/* Receiver Signature */}
             <div className="border border-border rounded-lg p-4 flex flex-col items-center justify-center min-h-[140px] bg-canvas">
