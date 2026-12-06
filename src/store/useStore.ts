@@ -4,13 +4,16 @@ import * as mockData from './mockData';
 import { 
   JobPosition, Location, Attribute, ItemGroup, PPEItem, Kit, Employee, 
   StockBalance, StockMovement, StockAdjustment, Issuance, IssuanceReturn, 
-  ScrapEntry, ModuleSettings, BaseEntity, OpeningBalance, Batch, AuditLog, LoanLineItem,
-  UnitOfMeasure, SerialUnit, SerialEvent, SerialStatus, AppNotification
+  ScrapEntry, ModuleSettings, BaseEntity, OpeningBalance, OpeningBalanceLine, Batch, AuditLog, LoanLineItem,
+  UnitOfMeasure, SerialUnit, SerialEvent, SerialStatus, AppNotification, LedgerLine, SavedReportView, ReportSchedule, ReportFilters
 } from '../types';
 import { addDays, addMonths, addYears } from 'date-fns';
 import { seedDefaultUnits, SystemFlags } from './migrations';
 import { registerSerialUnits, moveSerialUnits, MoveParams } from './serialEngine';
 import { SerialEntryError, validateSerialEntry } from '../lib/serials';
+import { ledgerLines, seedLedger, LedgerInput } from './ledger';
+import { buildStockBalance } from '../lib/stockReport';
+import { isScheduleDue, describeSchedule } from '../lib/reportSchedule';
 import {
   ReturnCondition, applyReturnStock, findSiteLocation, isScrapLoc, isUsedLoc, missingSiteLocationMessage,
   remainingLifespanDays, replacementDateFromRemaining,
@@ -94,6 +97,10 @@ export interface AppState {
   serialUnits: SerialUnit[];
   serialEvents: SerialEvent[];
   notifications: AppNotification[];
+  /** Stock ledger: one line per approved or applied stock change (Stock Balance report, as-of date, Stock Card). */
+  ledger: LedgerLine[];
+  savedViews: SavedReportView[];
+  reportSchedules: ReportSchedule[];
   /** Low-stock pairs (item|location) already notified: one message per downward crossing (BD-I466). */
   lowStockFlags: Record<string, true>;
   systemFlags: SystemFlags;
@@ -102,6 +109,15 @@ export interface AppState {
   runNotificationChecks: () => { created: number };
   notificationsFor: (user?: Employee) => AppNotification[];
   markNotificationsRead: (ids: string[]) => void;
+
+  // Saved Stock Balance views and their schedules (Stock Report story 4)
+  saveReportView: (name: string, filters: ReportFilters, ownerId: string) => SavedReportView;
+  deleteReportView: (id: string) => void;
+  saveReportSchedule: (s: Omit<ReportSchedule, 'id' | 'createdAt' | 'lastRunAt'> & { id?: string }) => ActionResult & { id?: string };
+  setSchedulePaused: (id: string, paused: boolean) => void;
+  deleteReportSchedule: (id: string) => void;
+  /** Runs the schedules that are due. Each recipient gets a copy that follows their own permissions and locations. */
+  runReportSchedules: (now?: Date, force?: string) => { sent: number };
 
   // Units of Measure (Epic 11)
   unitUsage: (unitId: string) => { itemIds: string[]; itemCount: number; trashedItemCount: number };
@@ -142,6 +158,8 @@ export interface AppState {
   saveOpeningBalance: (ob: OpeningBalance) => ActionResult & { applied?: boolean };
   approveOpeningBalance: (id: string, approverId: string) => ActionResult;
   rejectOpeningBalance: (id: string, reason: string) => void;
+  cancelOpeningBalance: (id: string, byId: string) => ActionResult;
+  cloneOpeningBalance: (id: string, byId: string) => ActionResult & { id?: string };
   closeOpeningBalance: (locationId: string, byId: string) => void;
 
   // Stock Adjustments & Movements
@@ -238,33 +256,79 @@ function validateOpeningBalanceSerials(state: AppState, ob: OpeningBalance): str
   return null;
 }
 
+/** The variant label of a receipt line: the chosen attribute values, in the order of the Item Group. */
+export function receiptVariantKey(state: Pick<AppState, 'ppeItems' | 'itemGroups' | 'attributes'>, line: { ppeItemId: string; attributes?: Record<string, string> }): string {
+  const item = state.ppeItems.find(p => p.id === line.ppeItemId);
+  const group = state.itemGroups.find(g => g.id === item?.itemGroupId);
+  return (group?.attributeIds || [])
+    .map(aid => state.attributes.find(a => a.id === aid)?.values.find(v => v.id === line.attributes?.[aid])?.value)
+    .filter(Boolean)
+    .join(' / ');
+}
+
+/** BD-I515: Opening Balance location status. Done = an approved one (or the lock), In Progress = Draft or Pending, else Open. */
+export function locationObStatus(state: Pick<AppState, 'openingBalances' | 'locations'>, locationId: string, exceptId?: string): 'Open' | 'In Progress' | 'Done' {
+  const obs = state.openingBalances.filter(o => o.locationId === locationId && (o.receiptType || 'Opening Balance') === 'Opening Balance' && o.id !== exceptId);
+  if (obs.some(o => o.status === 'Approved') || state.locations.find(l => l.id === locationId)?.openingBalanceClosed) return 'Done';
+  if (obs.some(o => o.status === 'Draft' || o.status === 'Pending Approval')) return 'In Progress';
+  return 'Open';
+}
+
 /**
- * BD-I515: Opening Balance and Goods Receipt create NEW batches only. A batch that already exists for the item at the location
- * is added to with Stock IN (BD-I516). A Goods Receipt also needs its supplier and delivery note.
+ * BD-I515 / BD-I520: the line rules shared by Opening Balance and Goods Receipt. A line is rejected when the item is unknown,
+ * inactive or not linked to the location, an Item Group attribute is missing or has a value outside the group, an attribute
+ * of another group is filled, batch / expiry / quantity are missing, the line is a duplicate, or the batch already exists
+ * (use Stock IN, BD-I516). An expiry before the receipt date is a warning the user confirms (`pastExpiryConfirmed`).
+ * Returns the first problem found, or null.
  */
-function validateNewBatches(state: AppState, ob: OpeningBalance): string | null {
-  if (ob.receiptType === 'Goods Receipt' && (!ob.supplier?.trim() || !ob.deliveryNote?.trim())) {
-    return 'Supplier and Delivery Note are required for a Goods Receipt.';
-  }
+export function validateReceiptLines(state: AppState, ob: OpeningBalance): string | null {
   const seen = new Set<string>();
   for (const line of ob.lines) {
-    const item = state.ppeItems.find(p => p.id === line.ppeItemId);
-    const key = `${line.ppeItemId}|${line.variantKey || ''}|${line.batchNumber}`;
-    if (seen.has(key)) return `${item?.itemCode || 'Item'}: batch ${line.batchNumber} appears twice on this document.`;
-    seen.add(key);
-    if (state.batches.some(b => b.batchNumber === line.batchNumber && b.ppeItemId === line.ppeItemId && b.locationId === ob.locationId)) {
-      return `${item?.itemCode || 'Item'}: batch ${line.batchNumber} already exists at this location. Use Stock IN to add to an existing batch (BD-I516).`;
-    }
+    const err = validateReceiptLine(state, ob, line, seen);
+    if (err) return err;
   }
   return null;
 }
 
-/** An Opening Balance always needs Admin approval. A Goods Receipt needs it only when it holds a Risk Category III line. */
-function receiptNeedsApproval(state: AppState, ob: OpeningBalance): boolean {
-  if (ob.receiptType !== 'Goods Receipt') return true;
-  return ob.lines.some(l => state.ppeItems.find(p => p.id === l.ppeItemId)?.riskCategory === 'III');
-}
+/** One line of the rules above. seen collects item|variant|batch keys so duplicates are found across lines. */
+export function validateReceiptLine(state: AppState, ob: Pick<OpeningBalance, 'locationId' | 'referenceDate' | 'pastExpiryConfirmed'>, line: OpeningBalanceLine, seen: Set<string>): string | null {
+  {
+    const item = state.ppeItems.find(p => p.id === line.ppeItemId);
+    if (!item || !item.active || item.deletedAt) return `${item?.itemCode || line.ppeItemId || 'Item'}: unknown or inactive item.`;
+    const code = item.itemCode;
+    if (!item.locationIds.includes(ob.locationId)) return `${code}: not linked to this location.`;
 
+    const group = state.itemGroups.find(g => g.id === item.itemGroupId);
+    const required = group?.attributeIds || [];
+    const given = Object.entries(line.attributes || {}).filter(([, v]) => v);
+    for (const [aid] of given) {
+      if (!required.includes(aid)) return `${code}: ${state.attributes.find(a => a.id === aid)?.name || aid} is not an attribute of its Item Group.`;
+    }
+    for (const aid of required) {
+      const attr = state.attributes.find(a => a.id === aid);
+      const val = line.attributes?.[aid];
+      if (!val) return `${code}: ${attr?.name || aid} is required.`;
+      if (!attr?.values.some(v => v.id === val)) return `${code}: the ${attr?.name || aid} value is not one of the allowed values.`;
+    }
+
+    if (!line.batchNumber?.trim()) return `${code}: batch number is required.`;
+    if (!line.expiryDate) return `${code}: expiry date is required.`;
+    if (item.serialTracked) {
+      if (!(line.serialNumbers || []).length) return `${code} is serial tracked: enter one serial number per unit.`;
+    } else if (!(line.quantity > 0)) return `${code}: quantity must be above zero.`;
+    if (!ob.pastExpiryConfirmed && ob.referenceDate && new Date(line.expiryDate) < new Date(ob.referenceDate)) {
+      return `${code}: expiry ${line.expiryDate} is before the receipt date. Confirm to continue.`;
+    }
+
+    const key = `${line.ppeItemId}|${receiptVariantKey(state, line)}|${line.batchNumber}`;
+    if (seen.has(key)) return `${code}: item, variant and batch ${line.batchNumber} appear twice on this document.`;
+    seen.add(key);
+    if (state.batches.some(b => b.batchNumber === line.batchNumber && b.ppeItemId === line.ppeItemId && b.locationId === ob.locationId)) {
+      return `${code}: batch ${line.batchNumber} already exists at this location. Use Stock IN to add to an existing batch (BD-I516).`;
+    }
+  }
+  return null;
+}
 /** Decrease batch availability by one per serial, grouped by the serial's batch. */
 function deductSerialBatches(batches: Batch[], units: SerialUnit[], locationId: string): Batch[] {
   const next = [...batches];
@@ -436,6 +500,7 @@ function reviewStockCount(
   set(s => ({
     stockAdjustments: mark(s),
     batches,
+    ledger: [...s.ledger, ...ledgerLines([{ date: now, docDate: adj.createdAt, docType: 'Adjustment', reference: adj.reference, documentId: adj.id, ppeItemId: adj.ppeItemId, locationId: adj.locationId, batchNumber: adj.batchNumber, variantKey: adj.variantKey, qty: delta, doneBy: adj.submittedBy, approvedBy: reviewerId }])],
     stockBalances: bumpBalance(s.stockBalances, adj.ppeItemId, adj.locationId, delta),
     stockMovements: [...s.stockMovements, {
       id: generateId(), type: 'adjustment', ppeItemId: adj.ppeItemId, locationId: adj.locationId, quantity: delta,
@@ -450,10 +515,19 @@ function reviewStockCount(
   return { success: true };
 }
 
+/** Ledger lines of a Stock IN / OUT once it is applied or approved. Quarantine changes no on-hand. */
+function adjustmentLedger(adj: StockAdjustment, when: string, approvedBy?: string): LedgerInput[] {
+  if (adj.reasonCategory === 'Quarantined' || adj.type === 'COUNT') return [];
+  const base = { date: when, docDate: adj.createdAt, docType: (adj.type === 'IN' ? 'Stock IN' : 'Stock OUT') as 'Stock IN' | 'Stock OUT', reference: adj.reference, documentId: adj.id, ppeItemId: adj.ppeItemId, doneBy: adj.submittedBy, approvedBy };
+  const out: LedgerInput[] = [{ ...base, locationId: adj.locationId, batchNumber: adj.reasonCategory === 'Disposed' ? '' : adj.batchNumber, variantKey: adj.variantKey, qty: adj.quantityDelta }];
+  if (adj.destinationLocationId && adj.quantityDelta < 0) out.push({ ...base, locationId: adj.destinationLocationId, batchNumber: '', qty: -adj.quantityDelta }); // scrapped stock lands in the Scrap location
+  return out;
+}
+
 /** Collections a multi-step operation changes, so it can be undone as one transaction. */
 const SNAPSHOT_KEYS = [
   'stockBalances', 'batches', 'stockMovements', 'scrapEntries', 'issuances', 'issuanceReturns',
-  'serialUnits', 'serialEvents', 'auditLogs', 'stockAdjustments', 'openingBalances', 'notifications',
+  'serialUnits', 'serialEvents', 'auditLogs', 'stockAdjustments', 'openingBalances', 'notifications', 'ledger',
 ] as const;
 export type StoreSnapshot = Pick<AppState, typeof SNAPSHOT_KEYS[number]>;
 function takeSnapshot(state: AppState): StoreSnapshot {
@@ -531,6 +605,9 @@ export const usePPEStore = create<AppState>((set, get) => ({
   serialUnits: mockData.mockSerialUnits,
   serialEvents: mockData.mockSerialEvents,
   notifications: [],
+  ledger: seedLedger(mockData.mockStockBalances, mockData.mockBatches),
+  savedViews: [],
+  reportSchedules: [],
   lowStockFlags: {},
   systemFlags: initialUnitSeed.flags,
 
@@ -1090,9 +1167,20 @@ export const usePPEStore = create<AppState>((set, get) => ({
       return item?.serialTracked ? { ...l, quantity: (l.serialNumbers || []).length } : l;
     });
     ob = { ...ob, lines };
+    // Cancelled and Rejected are final: the way on is Clone (BD-I515, BD-I520).
+    const previous = state0.openingBalances.find(o => o.id === ob.id);
+    if (previous && (previous.status === 'Cancelled' || previous.status === 'Rejected' || previous.status === 'Approved')) {
+      return { success: false, message: `A ${previous.status} document cannot be changed. Clone it to start a new Draft.` };
+    }
     if (ob.status !== 'Draft') {
-      const err = validateOpeningBalanceSerials(state0, ob) || validateNewBatches(state0, ob);
+      const err = validateOpeningBalanceSerials(state0, ob) || validateReceiptLines(state0, ob);
       if (err) return { success: false, message: err };
+    }
+    // One Opening Balance per location: not when one is Done or already in progress. A Goods Receipt has no such limit.
+    if ((ob.receiptType || 'Opening Balance') === 'Opening Balance') {
+      const st = locationObStatus(state0, ob.locationId, ob.id);
+      if (st === 'Done') return { success: false, message: 'This location already has its Opening Balance. Use a Goods Receipt.' };
+      if (st === 'In Progress') return { success: false, message: 'An Opening Balance for this location is already in progress.' };
     }
     set((state) => {
       const idx = state.openingBalances.findIndex(o => o.id === ob.id);
@@ -1110,14 +1198,45 @@ export const usePPEStore = create<AppState>((set, get) => ({
       after: ob
     });
 
-    // BD-I515: a Goods Receipt needs approval only for Risk Category III lines. Everything else applies directly.
-    if (ob.status === 'Pending Approval' && !receiptNeedsApproval(get(), ob)) {
-      const applied = get().approveOpeningBalance(ob.id, ob.preparedBy);
-      return applied.success
-        ? { success: true, applied: true }
-        : { success: true, applied: false, message: `Saved as Pending Approval: ${applied.message}` };
-    }
+    // Both receipt types go through approval: nothing posts until it is approved.
     return { success: true, applied: false };
+  },
+
+  // Cancel a Draft (BD-I515, BD-I520).
+  cancelOpeningBalance: (id, byId) => {
+    const ob = get().openingBalances.find(o => o.id === id);
+    if (!ob) return { success: false, message: 'Document not found.' };
+    if (ob.status !== 'Draft') return { success: false, message: 'Only a Draft can be cancelled.' };
+    set(s => ({ openingBalances: s.openingBalances.map(o => o.id === id ? { ...o, status: 'Cancelled' as const } : o) }));
+    get().recordAudit({ action: 'CANCEL_RECEIPT', objectType: 'OpeningBalance', objectReference: ob.reference || id, performedBy: byId });
+    return { success: true };
+  },
+
+  // Clone from any status into a new Draft (BD-I515, BD-I520).
+  cloneOpeningBalance: (id, byId) => {
+    const ob = get().openingBalances.find(o => o.id === id);
+    if (!ob) return { success: false, message: 'Document not found.' };
+    const type = ob.receiptType || 'Opening Balance';
+    const draft: OpeningBalance = {
+      ...JSON.parse(JSON.stringify(ob)),
+      id: generateId(),
+      reference: `ADJ-${type === 'Goods Receipt' ? 'GR' : 'OB'}-${new Date().getFullYear()}-${Date.now().toString().slice(-5)}`,
+      status: 'Draft',
+      preparedBy: byId,
+      approvedBy: undefined, approvedAt: undefined, rejectionReason: undefined, submittedAt: undefined,
+      pastExpiryConfirmed: false,
+      clonedFromId: ob.id,
+      createdAt: new Date().toISOString(),
+      lines: ob.lines.map(l => ({ ...JSON.parse(JSON.stringify(l)), id: generateId() })),
+    };
+    // A cloned Opening Balance obeys the same one-per-location rule.
+    if (type === 'Opening Balance') {
+      const st = locationObStatus(get(), ob.locationId, ob.id);
+      if (st !== 'Open') return { success: false, message: st === 'Done' ? 'This location already has its Opening Balance.' : 'An Opening Balance for this location is already in progress.' };
+    }
+    set(s => ({ openingBalances: [...s.openingBalances, draft] }));
+    get().recordAudit({ action: 'CLONE_RECEIPT', objectType: 'OpeningBalance', objectReference: draft.reference || draft.id, details: `Cloned from ${ob.reference || ob.id}`, performedBy: byId });
+    return { success: true, id: draft.id };
   },
 
   approveOpeningBalance: (id, approverId) => {
@@ -1127,14 +1246,15 @@ export const usePPEStore = create<AppState>((set, get) => ({
 
     const isReceipt = ob.receiptType === 'Goods Receipt';
     const loc = state.locations.find(l => l.id === ob.locationId);
-    // The Opening Balance lock never stops a Goods Receipt: those stay open at any time (BD-I515).
-    if (!isReceipt && loc?.openingBalanceClosed) {
-      return { success: false, message: 'Opening balance is closed for this location. Use a Goods Receipt or a stock adjustment (PPE-024).' };
+    // Goods Receipts stay open at any time, with or without an Opening Balance (BD-I520). A second Opening Balance never posts.
+    if (!isReceipt && (loc?.openingBalanceClosed || state.openingBalances.some(o => o.id !== ob.id && (o.receiptType || 'Opening Balance') === 'Opening Balance' && o.locationId === ob.locationId && o.status === 'Approved'))) {
+      return { success: false, message: 'This location already has its Opening Balance. Use a Goods Receipt or a stock adjustment (PPE-024).' };
     }
     if (loc?.stockCondition === 'Scrap' || loc?.locationType === 'Scrap') {
       return { success: false, message: 'Scrap location cannot have opening balance. Scrap stock comes only from returns and Stock OUT (PPE-024).' };
     }
-    const batchErr = validateNewBatches(state, ob);
+    // Every line is checked again on approval: a batch posted meanwhile blocks it (reject and clone).
+    const batchErr = validateReceiptLines(state, ob);
     if (batchErr) return { success: false, message: batchErr };
 
     const ref = ob.reference || `ADJ-${isReceipt ? 'GR' : 'OB'}-${new Date().getFullYear()}-${Date.now().toString().slice(-5)}`;
@@ -1175,6 +1295,7 @@ export const usePPEStore = create<AppState>((set, get) => ({
       quarantinedQty: 0,
       isQuarantined: false,
       expiryDate: line.expiryDate || new Date(new Date().setFullYear(new Date().getFullYear() + 2)).toISOString(),
+      variantKey: receiptVariantKey(state, line) || undefined,
       costPerUnit: line.costPerUnit,
       status: 'Active' as const,
       openingBalanceId: ob.id,
@@ -1201,7 +1322,17 @@ export const usePPEStore = create<AppState>((set, get) => ({
       }
     });
 
-    set({ openingBalances: newObs, batches: [...state.batches, ...newBatches], stockBalances: newBalances, serialUnits, serialEvents });
+    // An approved Opening Balance sets the location status to Done.
+    const approvedAt = new Date().toISOString();
+    set({
+      openingBalances: newObs, batches: [...state.batches, ...newBatches], stockBalances: newBalances, serialUnits, serialEvents,
+      ledger: [...state.ledger, ...ledgerLines(ob.lines.map(l => ({
+        date: approvedAt, docDate: ob.referenceDate, docType: isReceipt ? 'Goods Receipt' as const : 'Opening Balance' as const, reference: ref, documentId: ob.id,
+        ppeItemId: l.ppeItemId, locationId: ob.locationId, batchNumber: l.batchNumber, variantKey: receiptVariantKey(state, l), qty: l.quantity,
+        doneBy: ob.preparedBy, approvedBy: approverId,
+      })))],
+      ...(isReceipt ? {} : { locations: state.locations.map(l => l.id === ob.locationId ? { ...l, openingBalanceClosed: true } : l) }),
+    });
 
     get().recordAudit({
       action: isReceipt ? 'APPROVE_GOODS_RECEIPT' : 'APPROVE_OPENING_BALANCE',
@@ -1215,6 +1346,8 @@ export const usePPEStore = create<AppState>((set, get) => ({
   },
 
   rejectOpeningBalance: (id, reason) => {
+    if (!reason?.trim()) return; // a rejection needs a reason
+    if (get().openingBalances.find(o => o.id === id)?.status !== 'Pending Approval') return;
     set((state) => ({
       openingBalances: state.openingBalances.map(o => 
         o.id === id ? { ...o, status: 'Rejected' as const, rejectionReason: reason } : o
@@ -1463,6 +1596,7 @@ export const usePPEStore = create<AppState>((set, get) => ({
 
     set((state) => ({
       stockAdjustments: [adjWithId, ...state.stockAdjustments],
+      ledger: isApplied ? [...state.ledger, ...ledgerLines(adjustmentLedger(adjWithId, new Date().toISOString(), adjustment.submittedBy))] : state.ledger,
       stockBalances: isApplied ? newBalances : state.stockBalances,
       batches: isApplied ? newBatches : state.batches,
       stockMovements: isApplied ? newMovements : state.stockMovements,
@@ -1566,8 +1700,10 @@ export const usePPEStore = create<AppState>((set, get) => ({
       });
     }
 
+    const reviewedAt = new Date().toISOString();
     set({
-      stockAdjustments: state.stockAdjustments.map(a => a.id === id ? { ...a, status, reviewedBy: reviewerId } : a),
+      stockAdjustments: state.stockAdjustments.map(a => a.id === id ? { ...a, status, reviewedBy: reviewerId, reviewedAt } : a),
+      ledger: status === 'approved' ? [...state.ledger, ...ledgerLines(adjustmentLedger(adj, reviewedAt, reviewerId))] : state.ledger,
       stockBalances: status === 'approved' ? newBalances : state.stockBalances,
       batches: status === 'approved' ? newBatches : state.batches,
       stockMovements: status === 'approved' ? newMovements : state.stockMovements,
@@ -1710,10 +1846,13 @@ export const usePPEStore = create<AppState>((set, get) => ({
       createdAt: new Date().toISOString()
     });
 
+    const xferAt = new Date().toISOString();
+    const xferBase = { date: xferAt, docType: 'Transfer' as const, reference: ref, ppeItemId, batchNumber, variantKey: sourceBatch.variantKey, doneBy: byId, approvedBy: byId };
     set({
       stockBalances: newBalances,
       batches: newBatches,
       stockMovements: newMovements,
+      ledger: [...state.ledger, ...ledgerLines([{ ...xferBase, locationId: fromLocationId, qty: -quantity }, { ...xferBase, locationId: toLocationId, qty: quantity }])],
       ...(serialMove && serialMove.ok ? { serialUnits: serialMove.serialUnits, serialEvents: serialMove.serialEvents } : {})
     });
 
@@ -1908,6 +2047,62 @@ export const usePPEStore = create<AppState>((set, get) => ({
 
   markNotificationsRead: (ids) => set(s => ({ notifications: s.notifications.map(n => ids.includes(n.id) ? { ...n, read: true } : n) })),
 
+  saveReportView: (name, filters, ownerId) => {
+    const view: SavedReportView = { id: generateId(), name: name.trim() || 'Stock view', ownerId, filters: JSON.parse(JSON.stringify(filters)), createdAt: new Date().toISOString() };
+    set(s => ({ savedViews: [...s.savedViews, view] }));
+    return view;
+  },
+  deleteReportView: (id) => set(s => ({ savedViews: s.savedViews.filter(v => v.id !== id), reportSchedules: s.reportSchedules.filter(x => x.viewId !== id) })),
+
+  saveReportSchedule: (input) => {
+    const s = get();
+    if (!s.savedViews.some(v => v.id === input.viewId)) return { success: false, message: 'Pick a saved view.' };
+    // Users in the system only (Story 4)
+    const bad = input.recipientIds.find(id => !s.employees.some(e => e.id === id));
+    if (bad) return { success: false, message: 'Recipients must be users of the system.' };
+    if (input.recipientIds.length === 0) return { success: false, message: 'Pick at least one recipient.' };
+    const id = input.id || generateId();
+    const existing = s.reportSchedules.find(x => x.id === id);
+    const next: ReportSchedule = { ...input, id, createdAt: existing?.createdAt || new Date().toISOString(), lastRunAt: existing?.lastRunAt };
+    set(st => ({ reportSchedules: existing ? st.reportSchedules.map(x => x.id === id ? next : x) : [...st.reportSchedules, next] }));
+    return { success: true, id };
+  },
+  setSchedulePaused: (id, paused) => set(s => ({ reportSchedules: s.reportSchedules.map(x => x.id === id ? { ...x, paused } : x) })),
+  deleteReportSchedule: (id) => set(s => ({ reportSchedules: s.reportSchedules.filter(x => x.id !== id) })),
+
+  runReportSchedules: (now = new Date(), force) => {
+    const s = get();
+    const out: AppNotification[] = [];
+    const ranIds = new Set<string>();
+    const make = (n: Omit<AppNotification, 'id' | 'createdAt' | 'read'>): AppNotification => ({ ...n, id: generateId(), createdAt: now.toISOString(), read: false });
+    for (const sch of s.reportSchedules) {
+      if (!(force === sch.id || isScheduleDue(sch, now))) continue;
+      const view = s.savedViews.find(v => v.id === sch.viewId);
+      if (!view) continue;
+      ranIds.add(sch.id);
+      for (const rid of sch.recipientIds) {
+        const user = s.employees.find(e => e.id === rid);
+        // A deactivated recipient is skipped and the owner is told.
+        if (!user || !user.active || user.status === 'Terminated' || user.status === 'Transferred' || user.status === 'Inactive') {
+          out.push(make({ type: 'report', title: 'Scheduled report skipped', message: `"${view.name}" was not sent to ${user?.name || rid}: the user is inactive.`, userId: sch.ownerId, dedupeKey: `rep:${sch.id}:skip:${rid}:${now.getTime()}` }));
+          continue;
+        }
+        // The copy is built with the recipient's own scope and permissions: locations and value follow them.
+        const report = buildStockBalance(s, user, view.filters);
+        const body = report.lines.length === 0
+          ? 'No items match'
+          : ` line(s), ${report.kpis.itemsBelowMin} below min, ${report.kpis.batchesExpiringSoon} expiring soon, ${report.kpis.expiredBatches} expired` + (report.kpis.totalValue === null ? '' : `, value ${Math.round(report.kpis.totalValue).toLocaleString()}`);
+        out.push(make({ type: 'report', title: `Stock report: ${view.name}`, message: ` (${sch.format}). ${body}.`, userId: rid, link: `/reports/stock-balance?view=${view.id}`, dedupeKey: `rep:${sch.id}:${rid}:${now.getTime()}` }));
+      }
+    }
+    if (ranIds.size === 0) return { sent: 0 };
+    set(st => ({
+      notifications: [...out, ...st.notifications],
+      reportSchedules: st.reportSchedules.map(x => ranIds.has(x.id) ? { ...x, lastRunAt: now.toISOString() } : x),
+    }));
+    return { sent: out.filter(n => n.title.startsWith('Stock report')).length };
+  },
+
   // Items an employee still holds (issued or partly returned), so a kit can flag them (BD-I468).
   activeHoldings: (employeeId, ppeItemId) =>
     get().issuances.filter(i =>
@@ -2053,8 +2248,16 @@ export const usePPEStore = create<AppState>((set, get) => ({
       });
     }
 
+    // Ledger: one Out line per batch (a tracked item leaves by the batch of each serial).
+    const issueOut = new Map<string, number>();
+    if (serialMove && serialMove.ok) for (const u of serialMove.moved) issueOut.set(u.batchNumber || '', (issueOut.get(u.batchNumber || '') || 0) + 1);
+    else if (issuanceData.ppeItemId) issueOut.set(issuanceData.batchNumber || '', issuanceData.quantity);
     set({
       issuances: updatedIssuances,
+      ledger: [...state.ledger, ...ledgerLines([...issueOut].map(([bn, q]) => ({
+        date: newIssuance.issueDate, docType: 'Issue' as const, reference: ref, documentId: id, ppeItemId: issuanceData.ppeItemId!, locationId: issuanceData.locationId,
+        batchNumber: bn, variantKey: issuanceData.variantKey, qty: -q, employeeId: issuanceData.employeeId, holderName: issuanceData.holderName, doneBy: issuanceData.issuedBy, approvedBy: issuanceData.issuedBy,
+      })))],
       stockBalances: newBalances,
       batches: newBatches,
       stockMovements: newMovements,
@@ -2348,8 +2551,18 @@ export const usePPEStore = create<AppState>((set, get) => ({
       lines: lineItems
     };
 
+    const loanLedger: LedgerInput[] = [];
+    items.forEach((it, i) => {
+      const where = it.locationId || locationId;
+      if (movedByLine[i].length > 0) {
+        const per = new Map<string, number>();
+        for (const u of movedByLine[i]) per.set(u.batchNumber || '', (per.get(u.batchNumber || '') || 0) + 1);
+        per.forEach((q, bn) => loanLedger.push({ date: newLoanIssuance.issueDate, docType: 'Loan', reference: ref, documentId: loanId, ppeItemId: it.ppeItemId, locationId: where, batchNumber: bn, qty: -q, holderName, doneBy: issuedBy, approvedBy: issuedBy }));
+      } else loanLedger.push({ date: newLoanIssuance.issueDate, docType: 'Loan', reference: ref, documentId: loanId, ppeItemId: it.ppeItemId, locationId: where, batchNumber: lineBatches[i], qty: -it.quantity, holderName, doneBy: issuedBy, approvedBy: issuedBy });
+    });
     set({
       issuances: [newLoanIssuance, ...state.issuances],
+      ledger: [...state.ledger, ...ledgerLines(loanLedger)],
       stockBalances: newBalances,
       batches: newBatches,
       stockMovements: newMovements,
@@ -2385,6 +2598,7 @@ export const usePPEStore = create<AppState>((set, get) => ({
     let newScraps = [...state.scrapEntries];
     let newMovements = [...state.stockMovements];
     const newReturns: IssuanceReturn[] = [];
+    const retLedger: LedgerInput[] = [];
     const ref = loan.reference || loan.id;
     const originOf = (line: LoanLineItem) => line.locationId || loan.locationId;
 
@@ -2464,6 +2678,7 @@ export const usePPEStore = create<AppState>((set, get) => ({
       newBatches = routed.batches;
       newMovements = routed.stockMovements;
       newScraps = routed.scrapEntries;
+      for (const m of routed.moves) retLedger.push({ docType: 'Return', reference: ref, documentId: loan.id, ppeItemId: currentLine.ppeItemId, locationId: m.locationId, batchNumber: m.batchNumber, qty: m.qty, holderName: loan.holderName, doneBy: returnedBy, approvedBy: returnedBy });
 
       newReturns.push({
         id: generateId(),
@@ -2495,6 +2710,7 @@ export const usePPEStore = create<AppState>((set, get) => ({
       batches: newBatches,
       scrapEntries: newScraps,
       stockMovements: newMovements,
+      ledger: [...state.ledger, ...ledgerLines(retLedger)],
       issuanceReturns: [...newReturns, ...state.issuanceReturns],
       serialUnits,
       serialEvents
@@ -2603,6 +2819,9 @@ export const usePPEStore = create<AppState>((set, get) => ({
           : {})
       } : i),
       issuanceReturns: [newReturn, ...state.issuanceReturns],
+      ...(routed && routed.ok && issuance.ppeItemId
+        ? { ledger: [...state.ledger, ...ledgerLines(routed.moves.map(m => ({ docType: 'Return' as const, reference: ref, documentId: issuance.id, ppeItemId: issuance.ppeItemId!, locationId: m.locationId, batchNumber: m.batchNumber, qty: m.qty, employeeId: issuance.employeeId, doneBy: returnedBy, approvedBy: returnedBy })))] }
+        : {}),
       ...(routed && routed.ok
         ? { stockBalances: routed.stockBalances, batches: routed.batches, stockMovements: routed.stockMovements, scrapEntries: routed.scrapEntries }
         : {}),
@@ -2651,6 +2870,10 @@ export const usePPEStore = create<AppState>((set, get) => ({
         reversedBy,
         reversedAt: new Date().toISOString()
       } : s),
+      ledger: [...state.ledger, ...ledgerLines([
+        { docType: 'Scrap Reversal', reference: `SCRAP-REV-${id}`, ppeItemId: scrap.ppeItemId, locationId: scrap.locationId, qty: -scrap.quantity, doneBy: reversedBy, approvedBy: reversedBy },
+        { docType: 'Scrap Reversal', reference: `SCRAP-REV-${id}`, ppeItemId: scrap.ppeItemId, locationId: usedLoc.id, qty: scrap.quantity, doneBy: reversedBy, approvedBy: reversedBy },
+      ])],
       stockBalances: newBalances
     });
 

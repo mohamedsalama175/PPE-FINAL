@@ -1,16 +1,18 @@
 import * as React from 'react';
 import { useNavigate } from 'react-router-dom';
-import { useStore } from '../store/useStore';
+import { useStore, locationObStatus } from '../store/useStore';
 import { PageHeader } from '../components/layout/PageHeader';
 import { DataTable } from '../components/ui/DataTable';
 import { StatusBadge } from '../components/ui/StatusBadge';
 import { Button } from '../components/ui/Button';
 import { Plus, ClipboardList, Lock, CheckCircle2 } from 'lucide-react';
 import { format } from 'date-fns';
+import { useToastStore } from '../store/toastStore';
 
 export default function OpeningBalances() {
   const navigate = useNavigate();
-  const { openingBalances, locations } = useStore();
+  const { openingBalances, locations, cloneOpeningBalance, currentUser } = useStore();
+  const addToast = useToastStore(s => s.addToast);
 
   return (
     <div className="space-y-6">
@@ -35,28 +37,23 @@ export default function OpeningBalances() {
       <div className="bg-surface border border-border rounded-lg p-4 shadow-sm">
         <h4 className="text-xs font-bold uppercase tracking-wider text-body mb-3">Warehouse Opening Count Status (PPE-024)</h4>
         <div className="flex flex-wrap gap-2">
-          {locations.filter(l => l.stockCondition !== 'Scrap').map(loc => (
-            <div 
-              key={loc.id} 
-              className={`px-3 py-1.5 rounded border text-xs flex items-center gap-2 ${
-                loc.openingBalanceClosed 
-                  ? 'bg-canvas text-body border-border' 
-                  : 'bg-green-50 text-safety-green border-green-200 font-semibold'
-              }`}
-            >
-              <span className="font-mono">{loc.code}</span>
-              <span>{loc.name}</span>
-              {loc.openingBalanceClosed ? (
-                <span className="inline-flex items-center text-[10px] bg-gray-200 text-gray-700 px-1.5 py-0.2 rounded font-bold">
-                  <Lock className="w-2.5 h-2.5 mr-0.5" /> Closed
+          {locations.filter(l => l.stockCondition !== 'Scrap' && l.locationType !== 'Scrap').map(loc => {
+            const st = locationObStatus({ openingBalances, locations }, loc.id);
+            return (
+              <div
+                key={loc.id}
+                className={`px-3 py-1.5 rounded border text-xs flex items-center gap-2 ${
+                  st === 'Done' ? 'bg-canvas text-body border-border' : st === 'In Progress' ? 'bg-amber-50 text-safety-amber-signal border-amber-200 font-semibold' : 'bg-green-50 text-safety-green border-green-200 font-semibold'
+                }`}
+              >
+                <span className="font-mono">{loc.code}</span>
+                <span>{loc.name}</span>
+                <span className={`inline-flex items-center text-[10px] px-1.5 py-0.2 rounded font-bold ${st === 'Done' ? 'bg-gray-200 text-gray-700' : st === 'In Progress' ? 'bg-amber-200 text-amber-900' : 'bg-green-200 text-green-900'}`}>
+                  {st === 'Done' && <Lock className="w-2.5 h-2.5 mr-0.5" />} {st}
                 </span>
-              ) : (
-                <span className="inline-flex items-center text-[10px] bg-green-200 text-green-900 px-1.5 py-0.2 rounded font-bold">
-                  Open
-                </span>
-              )}
-            </div>
-          ))}
+              </div>
+            );
+          })}
         </div>
       </div>
       
@@ -122,6 +119,7 @@ export default function OpeningBalances() {
                 if (row.status === 'Approved') variant = 'success';
                 if (row.status === 'Pending Approval') variant = 'warning';
                 if (row.status === 'Rejected') variant = 'error';
+                if (row.status === 'Cancelled') variant = 'neutral';
                 return <StatusBadge status={variant} label={row.status} />;
               }
             },
@@ -138,6 +136,14 @@ export default function OpeningBalances() {
                 <div className="flex justify-end gap-2">
                   <Button variant="ghost" size="sm" onClick={() => navigate(`/stock/opening-balances/${row.id}`)}>
                     View / Details
+                  </Button>
+                  <Button variant="ghost" size="sm" onClick={() => {
+                    const r = cloneOpeningBalance(row.id, currentUser.id);
+                    if (!r.success) { addToast(r.message || 'Could not clone.', 'error'); return; }
+                    addToast('Cloned into a new Draft.', 'success');
+                    navigate(`/stock/opening-balances/${r.id}`);
+                  }}>
+                    Clone
                   </Button>
                 </div>
               )

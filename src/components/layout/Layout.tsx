@@ -8,14 +8,16 @@ import {
   LayoutDashboard, Box, Tags, Layers, MapPin, Briefcase,
   PackageSearch, ClipboardList, ShieldAlert, Settings, Trash2,
   Menu, Globe, User, LogOut, ChevronRight, ArrowRightLeft,
-  Clock, Users, Upload, Sliders, History, Ruler, ScanBarcode, Scale
+  Clock, Users, Upload, Sliders, History, Ruler, ScanBarcode, Scale, FileBarChart, CalendarClock
 } from 'lucide-react';
 import { Role } from '../../types';
 import { NotificationBell } from './NotificationBell';
 
 export function Layout() {
   const { t, language, setLanguage } = useTranslation();
-  const { currentUser, employees, setCurrentUser, stockBalances, issuances, runNotificationChecks } = usePPEStore();
+  const { currentUser, employees, setCurrentUser, stockBalances, issuances, runNotificationChecks, runReportSchedules } = usePPEStore();
+  // Scheduled reports: checked on load and every minute while the app is open (the stand-in for the server scheduler)
+  React.useEffect(() => { runReportSchedules(); const t = setInterval(() => runReportSchedules(), 60000); return () => clearInterval(t); }, []); // eslint-disable-line react-hooks/exhaustive-deps
   // Runs on load and whenever stock or issuances change: the in-app stand-in for the nightly job.
   React.useEffect(() => { runNotificationChecks(); }, [stockBalances, issuances]); // eslint-disable-line react-hooks/exhaustive-deps
   const [sidebarCollapsed, setSidebarCollapsed] = React.useState(false);
@@ -49,6 +51,11 @@ export function Layout() {
       { to: '/stock/transfers', icon: ArrowRightLeft, label: 'Transfers', roles: ['Admin', 'HSE Supervisor', 'Store Keeper'] },
       { to: '/stock/opening-balances', icon: ClipboardList, label: 'Receipts & Opening Balances', roles: ['Admin', 'HSE Supervisor', 'Store Keeper'] },
       { to: '/serials', icon: ScanBarcode, label: t('serialNumbers'), roles: ['Admin', 'HSE Supervisor', 'Store Keeper'] },
+    ]},
+    { epic: 'Reports', items: [
+      { to: '/reports/stock-balance', icon: FileBarChart, label: 'Stock Balance', roles: ['Admin', 'HSE Supervisor', 'Store Keeper'] },
+      { to: '/reports/stock-card', icon: History, label: 'Stock Card', roles: ['Admin', 'HSE Supervisor', 'Store Keeper'] },
+      { to: '/reports/schedules', icon: CalendarClock, label: 'Scheduled Reports', roles: ['Admin', 'HSE Supervisor'] },
     ]},
     { epic: 'Operations & Custody', items: [
       { to: '/issuances', icon: ShieldAlert, label: t('issuance'), roles: ['Admin', 'HSE Supervisor', 'Direct Supervisor', 'Store Keeper'] },

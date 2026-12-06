@@ -70,6 +70,8 @@ export type ReturnStockResult =
       scrapEntries: ScrapEntry[];
       usedLocationId?: string;
       scrapLocationId?: string;
+      /** Stock that arrived, for the ledger: where, in which batch, how much. */
+      moves: { locationId: string; batchNumber: string; qty: number }[];
     };
 
 const bump = (balances: StockBalance[], ppeItemId: string, locationId: string, delta: number): StockBalance[] => {
@@ -86,7 +88,7 @@ export function applyReturnStock(p: ReturnStockInput): ReturnStockResult {
 
   // Lost: no item, no stock movement.
   if (p.condition === 'lost') {
-    return { ok: true, stockBalances: p.stockBalances, batches: p.batches, stockMovements: p.stockMovements, scrapEntries: p.scrapEntries };
+    return { ok: true, stockBalances: p.stockBalances, batches: p.batches, stockMovements: p.stockMovements, scrapEntries: p.scrapEntries, moves: [] };
   }
 
   if (p.condition === 'good') {
@@ -138,6 +140,7 @@ export function applyReturnStock(p: ReturnStockInput): ReturnStockResult {
       }],
       scrapEntries: p.scrapEntries,
       usedLocationId: used.id,
+      moves: [{ locationId: used.id, batchNumber: p.tracked ? '' : `RET-${p.reference}`, qty: p.quantity }],
     };
   }
 
@@ -161,5 +164,6 @@ export function applyReturnStock(p: ReturnStockInput): ReturnStockResult {
       reversed: false, scrappedBy: p.userId, createdAt: now,
     }],
     scrapLocationId: scrap.id,
+    moves: [{ locationId: scrap.id, batchNumber: '', qty: p.quantity }],
   };
 }

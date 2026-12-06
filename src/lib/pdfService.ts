@@ -141,8 +141,10 @@ export function exportEmployeeTimelinePdf({
 const esc = (v: unknown) => String(v ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
 
 /** Printable table report (opens the print dialog, Save as PDF). Values are HTML-escaped. */
-export function exportTablePdf({ title, subtitle, headers, rows, totals }: {
+export function exportTablePdf({ title, subtitle, headers, rows, totals, headerLines, printedBy, signatureLines }: {
   title: string; subtitle?: string; headers: string[]; rows: (string | number)[][]; totals?: [string, string | number][];
+  /** Filters or a banner shown under the title. */
+  headerLines?: string[]; printedBy?: string; signatureLines?: string[];
 }) {
   const w = window.open('', '_blank');
   if (!w) { alert('Please allow popups to generate the PDF report.'); return; }
@@ -153,8 +155,11 @@ export function exportTablePdf({ title, subtitle, headers, rows, totals }: {
   w.document.open();
   w.document.write(`<!DOCTYPE html><html><head><title>${esc(title)}</title></head><body style="font-family:Segoe UI,Arial,sans-serif;margin:24px;color:#111827">
     <div style="margin-bottom:12px"><div style="font-size:18px;font-weight:800">${esc(title)}</div><div style="font-size:11px;color:#6b7280">${esc(subtitle || '')} &middot; Generated ${format(new Date(), 'yyyy-MM-dd HH:mm')}</div></div>
+    ${(headerLines || []).length ? `<div style="font-size:11px;margin-bottom:10px;padding:8px;border:1px solid #e5e7eb;border-radius:6px">${(headerLines || []).map(esc).join(' &middot; ')}</div>` : ''}
     <div style="display:flex;gap:10px;margin-bottom:14px">${tot}</div>
     <table style="width:100%;border-collapse:collapse"><thead><tr>${head}</tr></thead><tbody>${body}</tbody></table>
+    ${printedBy ? `<div style="margin-top:10px;font-size:11px;color:#6b7280">Printed by ${esc(printedBy)} on ${format(new Date(), 'yyyy-MM-dd HH:mm')}</div>` : ''}
+    ${(signatureLines || []).length ? `<div style="display:flex;gap:40px;margin-top:40px">${(signatureLines || []).map(l => `<div style="flex:1;border-top:1px solid #111;padding-top:4px;font-size:11px">${esc(l)}</div>`).join('')}</div>` : ''}
     <script>window.onload=function(){setTimeout(function(){window.print()},300)}</script></body></html>`);
   w.document.close();
 }

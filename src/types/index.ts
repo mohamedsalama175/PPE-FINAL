@@ -140,6 +140,8 @@ export interface Employee extends BaseEntity {
   status?: 'Active' | 'Terminated' | 'Transferred' | 'Inactive';
   email?: string;
   photoUrl?: string;
+  /** Permission View Stock Value (BD Stock Report). Default by role when not set: Admin and HSE Supervisor. */
+  canViewStockValue?: boolean;
   department?: string;
   site?: string;
   supervisorId?: string; // For Direct Supervisor team scoping
@@ -285,6 +287,8 @@ export interface ModuleSettings {
   recentIssuanceWindowDays: number;
   trashRetentionDays: number;
   siteLeadTimes: { site: string; leadTimeDays: number }[];
+  expiringSoonDays?: number; // Stock Balance flag, default 30
+  slowMovingDays?: number; // Stock Balance flag, default 90
 }
 
 export type ExpirySettings = ModuleSettings;
@@ -292,9 +296,11 @@ export type ExpirySettings = ModuleSettings;
 export interface OpeningBalanceLine {
   id: string;
   ppeItemId: string;
-  variantKey?: string;
+  variantKey?: string; // derived from the chosen attribute values, in the order of the Item Group
+  /** BD-I515/I520: one value per attribute of the item's Item Group (attributeId -> valueId). All required. */
+  attributes?: Record<string, string>;
   batchNumber: string;
-  expiryDate?: string;
+  expiryDate?: string; // required
   quantity: number;
   costPerUnit?: number;
   serialNumbers?: string[]; // PPE-057: one per unit for a tracked item; quantity = serialNumbers.length
@@ -312,7 +318,9 @@ export interface OpeningBalance {
   locationId: string;
   referenceDate: string;
   notes?: string;
-  status: 'Draft' | 'Pending Approval' | 'Approved' | 'Rejected';
+  status: 'Draft' | 'Pending Approval' | 'Approved' | 'Rejected' | 'Cancelled';
+  pastExpiryConfirmed?: boolean; // the user confirmed a line whose expiry is before the receipt date
+  clonedFromId?: string;
   preparedBy: string;
   approvedBy?: string;
   rejectionReason?: string;
@@ -346,7 +354,9 @@ export interface Batch {
 /** BD-I466 / BD-I473: in-app messages. Email and a nightly job need a backend, so these replace them here. */
 export interface AppNotification {
   id: string;
-  type: 'low_stock' | 'replacement_due' | 'loan_overdue';
+  type: 'low_stock' | 'replacement_due' | 'loan_overdue' | 'report';
+  /** Where a click goes (a scheduled report opens its saved view). */
+  link?: string;
   title: string;
   message: string;
   createdAt: string;
@@ -373,4 +383,63 @@ export interface AuditLog {
   reason?: string;
   before?: any;
   after?: any;
+}
+
+export type LedgerDocType =
+  | 'Opening Balance' | 'Goods Receipt' | 'Stock IN' | 'Stock OUT' | 'Transfer' | 'Adjustment'
+  | 'Issue' | 'Loan' | 'Return' | 'Scrap Reversal';
+
+/**
+ * One line of the stock ledger. Written when a document is approved or applied, never before (Draft and Pending write none).
+ * The date is the approval date, so the balance on a past day is the sum of the lines up to the end of that day.
+ */
+export interface LedgerLine {
+  id: string;
+  date: string; // approval / application time (ISO)
+  docDate?: string; // date on the document, for information
+  docType: LedgerDocType;
+  reference: string;
+  documentId?: string;
+  ppeItemId: string;
+  locationId: string;
+  batchNumber: string; // '' when the stock has no batch (scrap, tracked returns)
+  variantKey?: string;
+  qtyIn: number;
+  qtyOut: number;
+  employeeId?: string; // issues and returns
+  holderName?: string; // loans
+  doneBy: string;
+  approvedBy?: string;
+}
+
+/** A named set of Stock Balance filters (Story 4). */
+export interface ReportFilters {
+  locationIds: string[];
+  locationTypes: string[]; // New, Used, Scrap
+  includeScrap: boolean;
+  itemGroupIds: string[];
+  itemIds: string[];
+  attributeValueIds: string[]; // value ids
+  batchNo: string;
+  expiryTo: string; // up to this date, '' = none
+  flags: string[];
+  groupBy: 'item' | 'location';
+  includeZero: boolean;
+}
+
+export interface SavedReportView { id: string; name: string; ownerId: string; filters: ReportFilters; createdAt: string }
+
+export interface ReportSchedule {
+  id: string;
+  viewId: string;
+  ownerId: string;
+  frequency: 'Daily' | 'Weekly' | 'Monthly';
+  weekday?: number; // 0 = Sunday, for Weekly
+  dayOfMonth?: number; // for Monthly
+  time: string; // HH:mm
+  recipientIds: string[];
+  format: 'Excel' | 'PDF';
+  paused: boolean;
+  lastRunAt?: string;
+  createdAt: string;
 }

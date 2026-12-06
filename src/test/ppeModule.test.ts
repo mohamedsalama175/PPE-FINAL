@@ -362,12 +362,15 @@ async function runAllTests() {
   const obLine = {
     id: 'ob-line-test-1',
     ppeItemId: 'ppe-2',
+    attributes: { 'attr-3': 'val-3-1' },
+    expiryDate: '2030-01-01',
     batchNumber: 'OB-BATCH-TEST-99',
     quantity: 50,
     costPerUnit: 15
   };
   const testOb = {
     id: 'ob-test-live',
+    receiptType: 'Goods Receipt' as const, // loc-1 already has its Opening Balance, so new stock arrives as a Goods Receipt (BD-I520)
     locationId: 'loc-1',
     referenceDate: '2026-01-01',
     status: 'Pending Approval' as const,
@@ -382,7 +385,7 @@ async function runAllTests() {
   assert(postedBatch !== undefined, 'Batch created from opening balance line');
   assert(postedBatch?.availableQty === 50, 'Batch has correct available quantity');
   const updatedOb = usePPEStore.getState().openingBalances.find(o => o.id === testOb.id);
-  assert(updatedOb?.reference?.startsWith('ADJ-OB-') === true, 'Opening balance assigned reference ADJ-OB-YYYY-NNNNN');
+  assert(updatedOb?.reference?.startsWith('ADJ-GR-') === true, 'Goods Receipt assigned reference ADJ-GR-YYYY-NNNNN');
 
   // --------------------------------------------------------------------------
   // TEST 17: PPE-025 & PPE-026 Stock IN / Stock OUT & Damage Routing

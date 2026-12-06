@@ -1,7 +1,7 @@
 import * as React from 'react';
 import { useState, useEffect, useMemo } from 'react';
 import { useNavigate, useParams, useSearchParams } from 'react-router-dom';
-import { useStore } from '../store/useStore';
+import { useStore, locationObStatus, receiptVariantKey } from '../store/useStore';
 import { generateId } from '../lib/utils';
 import { PageHeader } from '../components/layout/PageHeader';
 import { Button } from '../components/ui/Button';
@@ -10,7 +10,7 @@ import { Select } from '../components/ui/Select';
 import { StatusBadge } from '../components/ui/StatusBadge';
 import { Trash2, Plus, Info, Upload, Download, AlertTriangle, CheckCircle2, Lock } from 'lucide-react';
 import { OpeningBalance, OpeningBalanceLine, ReceiptType } from '../types';
-import { downloadCsv, parseCsv } from '../lib/excelService';
+import { buildReceiptTemplate, parseReceiptSheet, buildErrorSheet, downloadBuffer, SheetRowError } from '../lib/receiptSheet';
 import { SerialEntryBox } from '../components/serials/SerialEntryBox';
 import { normalizeSerial } from '../lib/serials';
 import { useToastStore } from '../store/toastStore';
@@ -27,7 +27,8 @@ export default function OpeningBalanceForm() {
     saveOpeningBalance, 
     approveOpeningBalance, 
     rejectOpeningBalance,
-    closeOpeningBalance,
+    cancelOpeningBalance,
+    cloneOpeningBalance,
     stockBalances,
     batches,
     units,
@@ -57,7 +58,6 @@ export default function OpeningBalanceForm() {
   const [rejectReason, setRejectReason] = useState('');
   const [showRejectModal, setShowRejectModal] = useState(false);
   const [errors, setErrors] = useState<Record<string, string>>({});
-  const [importErrors, setImportErrors] = useState<{ row: number; error: string; line: any }[]>([]);
 
   useEffect(() => {
     if (existingDoc) {
@@ -77,9 +77,11 @@ export default function OpeningBalanceForm() {
       if (!l.active || l.deletedAt) return false;
       if (l.stockCondition === 'Scrap' || l.locationType === 'Scrap') return false; // Rule G6 & PPE-024
       if (isStoreKeeper && !l.assignedStoreKeeperIds.includes(currentUser.id)) return false;
+      // An Opening Balance is offered only for locations with status Open (a Goods Receipt: any location)
+      if (formData.receiptType !== 'Goods Receipt' && l.id !== formData.locationId && locationObStatus({ openingBalances, locations }, l.id, formData.id) !== 'Open') return false;
       return true;
     });
-  }, [locations, isStoreKeeper, currentUser.id]);
+  }, [locations, isStoreKeeper, currentUser.id, formData.receiptType, formData.locationId, formData.id, openingBalances]);
 
   const selectedLocation = useMemo(() => {
     return locations.find(l => l.id === formData.locationId);
@@ -87,18 +89,22 @@ export default function OpeningBalanceForm() {
 
   const isGR = formData.receiptType === 'Goods Receipt';
 
-  // PPE-024 Business Rule: Location already closed. A Goods Receipt is never blocked by it (BD-I515).
-  const isLocationClosed = !isGR && Boolean(selectedLocation?.openingBalanceClosed);
+  // BD-I515: one Opening Balance per location. Done or In Progress (by another document) blocks it. A Goods Receipt is never blocked.
+  const obStatus = useMemo(
+    () => (formData.locationId ? locationObStatus({ openingBalances, locations }, formData.locationId, formData.id) : 'Open'),
+    [formData.locationId, formData.id, openingBalances, locations]
+  );
+  const isLocationClosed = !isGR && obStatus !== 'Open' && (isNew || formData.status === 'Draft');
+  const locationHasApprovedBalance = false;
+  const isFinal = formData.status === 'Approved' || formData.status === 'Rejected' || formData.status === 'Cancelled';
 
-  // Validate location constraint: already approved Opening Balance (Goods Receipts are not limited)
-  const locationHasApprovedBalance = useMemo(() => {
-    if (isGR || !formData.locationId || existingDoc) return false;
-    return openingBalances.some(ob => (ob.receiptType || 'Opening Balance') === 'Opening Balance' && ob.locationId === formData.locationId && ob.status === 'Approved');
-  }, [isGR, formData.locationId, existingDoc, openingBalances]);
-
-  // BD-I515: a Goods Receipt needs approval only when it holds a Risk Category III line
-  const hasCatIII = lines.some(l => ppeItems.find(p => p.id === l.ppeItemId)?.riskCategory === 'III');
-  const needsApproval = !isGR || hasCatIII;
+  const store = useStore.getState;
+  const groupAttrs = (itemId?: string) => {
+    const st = store();
+    const item = st.ppeItems.find(p => p.id === itemId);
+    const group = st.itemGroups.find(g => g.id === item?.itemGroupId);
+    return (group?.attributeIds || []).map(aid => st.attributes.find(a => a.id === aid)).filter(Boolean) as ReturnType<typeof store>['attributes'];
+  };
 
   // Capacity calculation
   const totalQuantity = useMemo(() => {
@@ -123,13 +129,15 @@ export default function OpeningBalanceForm() {
     if (isLocationClosed) newErrors.locationId = 'Opening balance is closed for this location. Use a stock adjustment.';
     if (locationHasApprovedBalance) newErrors.locationId = 'An approved opening balance already exists for this location.';
     if (lines.length === 0) newErrors.lines = 'At least one line item is required';
-    if (isGR && !formData.supplier?.trim()) newErrors.supplier = 'Supplier is required for a Goods Receipt';
-    if (isGR && !formData.deliveryNote?.trim()) newErrors.deliveryNote = 'Delivery note is required for a Goods Receipt';
 
     const seenBatches = new Set<string>();
     lines.forEach((line, idx) => {
       if (!line.ppeItemId) newErrors[`line-${idx}-ppe`] = 'Item required';
       if (!line.batchNumber) newErrors[`line-${idx}-batch`] = 'Batch required';
+      if (!line.expiryDate) newErrors[`line-${idx}-expiry`] = 'Expiry required';
+      for (const a of groupAttrs(line.ppeItemId)) {
+        if (!line.attributes?.[a.id]) newErrors[`line-${idx}-attr-${a.id}`] = `Choose ${a.name}`;
+      }
       // BD-I515: only new batches here. An existing batch is added to with Stock IN.
       if (line.ppeItemId && line.batchNumber && formData.locationId && batches.some(b => b.batchNumber === line.batchNumber && b.ppeItemId === line.ppeItemId && b.locationId === formData.locationId)) {
         newErrors[`line-${idx}-batch`] = 'This batch already exists at the location: use Stock IN';
@@ -179,18 +187,27 @@ export default function OpeningBalanceForm() {
       referenceDate: formData.referenceDate,
       notes: formData.notes,
       status: 'Draft',
+      clonedFromId: formData.clonedFromId,
       preparedBy: formData.preparedBy || currentUser.id,
       lines: lines as OpeningBalanceLine[],
       createdAt: formData.createdAt || new Date().toISOString()
     };
     const res = saveOpeningBalance(doc);
     if (!res.success) { addToast(res.message || 'Could not save.', 'error'); return; }
-    addToast('Opening balance saved as Draft.', 'success');
+    addToast(` saved as Draft.`, 'success');
     navigate('/stock/opening-balances');
   };
 
   const handleSubmitApproval = () => {
     if (!validateForm()) return;
+
+    // An expiry before the receipt date is a warning the user confirms (BD-I515, BD-I520).
+    const past = lines.filter(l => l.expiryDate && formData.referenceDate && new Date(l.expiryDate) < new Date(formData.referenceDate));
+    let pastConfirmed = !!formData.pastExpiryConfirmed;
+    if (past.length > 0 && !pastConfirmed) {
+      if (!window.confirm(`Warning: ${past.length} line(s) expire before the receipt date. Submit anyway?`)) return;
+      pastConfirmed = true;
+    }
 
     const doc: OpeningBalance = {
       id: isNew ? generateId() : formData.id!,
@@ -202,6 +219,8 @@ export default function OpeningBalanceForm() {
       referenceDate: formData.referenceDate!,
       notes: formData.notes,
       status: 'Pending Approval',
+      pastExpiryConfirmed: pastConfirmed,
+      clonedFromId: formData.clonedFromId,
       preparedBy: formData.preparedBy || currentUser.id,
       lines: lines as OpeningBalanceLine[],
       createdAt: formData.createdAt || new Date().toISOString(),
@@ -209,9 +228,7 @@ export default function OpeningBalanceForm() {
     };
     const res = saveOpeningBalance(doc);
     if (!res.success) { addToast(res.message || 'Could not submit.', 'error'); return; }
-    if (res.message) addToast(res.message, 'info');
-    else if (res.applied) addToast('Goods Receipt posted: new batches created and stock increased.', 'success');
-    else addToast(isGR ? 'Goods Receipt has a Risk Category III line and waits for approval.' : 'Opening balance submitted for manager approval.', 'success');
+    addToast(isGR ? 'Goods Receipt submitted for approval. Nothing posts until it is approved.' : 'Opening balance submitted for approval.', 'success');
     navigate('/stock/opening-balances');
   };
 
@@ -222,7 +239,7 @@ export default function OpeningBalanceForm() {
         addToast(res.message || 'Error approving opening balance.', 'error');
         return;
       }
-      addToast('Opening balance approved. Batches and stock successfully posted (PPE-024).', 'success');
+      addToast(isGR ? 'Goods Receipt approved. New batches created and stock increased.' : 'Opening balance approved. The location status is now Done.', 'success');
       navigate('/stock/opening-balances');
     }
   };
@@ -240,19 +257,11 @@ export default function OpeningBalanceForm() {
     }
   };
 
-  const handleCloseLocationOpeningBalance = () => {
-    if (!formData.locationId) return;
-    if (window.confirm('Close opening balance for this location? Once closed, further opening balances cannot be posted (PPE-024).')) {
-      closeOpeningBalance(formData.locationId, currentUser.id);
-      addToast('Opening balance closed for this location.', 'success');
-    }
-  };
-
   const addLine = () => {
     setLines([...lines, { 
       id: generateId(), 
       ppeItemId: '', 
-      variantKey: '', 
+      attributes: {},
       batchNumber: `BATCH-${new Date().getFullYear()}-${Date.now().toString().slice(-4)}`, 
       quantity: 1, 
       costPerUnit: 0, 
@@ -263,7 +272,8 @@ export default function OpeningBalanceForm() {
   const updateLine = (index: number, field: keyof OpeningBalanceLine, value: any) => {
     const newLines = [...lines];
     newLines[index] = { ...newLines[index], [field]: value };
-    if (field === 'ppeItemId') newLines[index].serialNumbers = undefined; // a new item starts a new serial list
+    if (field === 'ppeItemId') { newLines[index].serialNumbers = undefined; newLines[index].attributes = {}; newLines[index].variantKey = undefined; } // a new item starts new attributes and serials
+    if (field === 'attributes') newLines[index].variantKey = receiptVariantKey(store(), newLines[index] as any) || undefined;
     if (field === 'serialNumbers') newLines[index].quantity = (value as string[]).length;
     setLines(newLines);
   };
@@ -272,127 +282,38 @@ export default function OpeningBalanceForm() {
     setLines(lines.filter((_, i) => i !== index));
   };
 
-  // PPE-024: Excel Template Download
-  const handleDownloadTemplate = () => {
-    // PPE-057: a serial-tracked item takes one row per unit with its Serial Number (Quantity is ignored).
-    const headers = ['Item Code', 'Variant', 'Batch Number', 'Expiry Date (YYYY-MM-DD)', 'Quantity', 'Cost Per Unit', 'Serial Number'];
-    const rows = [
-      ['HLM-001', 'Size L / Yellow', 'BATCH-2026-0001', '2028-12-31', 50, 120, ''],
-      ['GLV-001', 'Size M', 'BATCH-2026-0002', '2027-06-30', 100, 35, ''],
-      ['GASDET-4G', '', 'BATCH-2026-0003', '2029-01-15', 1, 950, 'SN-GD-2001'],
-      ['GASDET-4G', '', 'BATCH-2026-0003', '2029-01-15', 1, 950, 'SN-GD-2002']
-    ];
-    downloadCsv('ppe_opening_balance_template', headers, rows);
-    addToast('Opening balance template CSV downloaded.', 'success');
+  // BD-I521: Excel template (attribute columns + dropdowns + Reference sheet) and upload with row checks
+  const [sheetHeadersState, setSheetHeadersState] = useState<string[]>([]);
+  const [sheetErrors, setSheetErrors] = useState<SheetRowError[]>([]);
+
+  const handleDownloadTemplate = async () => {
+    if (!formData.locationId) { addToast('Choose the location first: the template lists its items.', 'error'); return; }
+    const buf = await buildReceiptTemplate(useStore.getState(), formData.locationId);
+    downloadBuffer(buf, `${isGR ? 'goods_receipt' : 'opening_balance'}_template.xlsx`);
+    addToast('Template downloaded. It has one column per attribute and a Reference sheet.', 'success');
   };
 
-  // PPE-024: Excel Upload with Preview and Error Reporting
-  const handleFileUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
+  const handleFileUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
+    e.target.value = '';
     if (!file) return;
-
-    const reader = new FileReader();
-    reader.onload = (event) => {
-      const content = event.target?.result as string;
-      const { rows } = parseCsv(content);
-      if (rows.length === 0) {
-        addToast('No rows found in uploaded file.', 'error');
-        return;
-      }
-
-      const validLines: Partial<OpeningBalanceLine>[] = [];
-      const errs: { row: number; error: string; line: any }[] = [];
-
-      rows.forEach((r, idx) => {
-        const itemCode = r['Item Code'] || Object.values(r)[0] || '';
-        const variant = r['Variant'] || Object.values(r)[1] || '';
-        const batchNum = r['Batch Number'] || Object.values(r)[2] || '';
-        const expDate = r['Expiry Date (YYYY-MM-DD)'] || Object.values(r)[3] || '';
-        const qtyStr = r['Quantity'] || Object.values(r)[4] || '';
-        const costStr = r['Cost Per Unit'] || Object.values(r)[5] || '0';
-
-        const item = ppeItems.find(p => p.itemCode.toUpperCase() === itemCode.trim().toUpperCase());
-        if (!item) {
-          errs.push({ row: idx + 2, error: `Item code not found: ${itemCode}`, line: r });
-          return;
-        }
-
-        // Check if item is linked to the location
-        if (formData.locationId && !item.locationIds.includes(formData.locationId)) {
-          errs.push({ row: idx + 2, error: `Item ${itemCode} is not linked to this location`, line: r });
-          return;
-        }
-
-        if (item.serialTracked) {
-          if (!batchNum) {
-            errs.push({ row: idx + 2, error: 'Batch number is required', line: r });
-            return;
-          }
-          const sn = normalizeSerial(r['Serial Number'] || '');
-          if (!sn) {
-            errs.push({ row: idx + 2, error: `${itemCode} is serial tracked: Serial Number is required`, line: r });
-            return;
-          }
-          const problem = validateNewSerials(item.id, [sn])[0];
-          const inFile = [...lines, ...validLines].some(l => l.ppeItemId === item.id && l.serialNumbers?.includes(sn));
-          if (problem || inFile) {
-            errs.push({ row: idx + 2, error: problem ? problem.message : `${sn} is repeated in the file`, line: r });
-            return;
-          }
-          const same = validLines.find(l => l.ppeItemId === item.id && l.batchNumber === batchNum.trim() && (l.variantKey || '') === variant.trim());
-          if (same) {
-            same.serialNumbers = [...(same.serialNumbers || []), sn];
-            same.quantity = same.serialNumbers.length;
-          } else {
-            validLines.push({
-              id: generateId(), ppeItemId: item.id, variantKey: variant.trim() || undefined, batchNumber: batchNum.trim(),
-              expiryDate: expDate.trim() || undefined, quantity: 1, serialNumbers: [sn], costPerUnit: parseFloat(costStr) || 0
-            });
-          }
-          return;
-        }
-
-        const qty = parseInt(qtyStr, 10);
-        if (isNaN(qty) || qty <= 0) {
-          errs.push({ row: idx + 2, error: `Quantity must be > 0: ${qtyStr}`, line: r });
-          return;
-        }
-
-        if (!batchNum) {
-          errs.push({ row: idx + 2, error: 'Batch number is required', line: r });
-          return;
-        }
-
-        validLines.push({
-          id: generateId(),
-          ppeItemId: item.id,
-          variantKey: variant.trim() || undefined,
-          batchNumber: batchNum.trim(),
-          expiryDate: expDate.trim() || undefined,
-          quantity: qty,
-          costPerUnit: parseFloat(costStr) || 0
-        });
-      });
-
-      setLines(prev => [...prev, ...validLines]);
-      setImportErrors(errs);
-
-      if (errs.length > 0) {
-        addToast(`Imported ${validLines.length} valid line(s). ${errs.length} row(s) had errors.`, 'info');
-      } else {
-        addToast(`Successfully imported ${validLines.length} lines from file.`, 'success');
-      }
-    };
-    reader.readAsText(file);
+    if (!formData.locationId) { addToast('Choose the location before uploading.', 'error'); return; }
+    const res = await parseReceiptSheet(await file.arrayBuffer(), useStore.getState(), {
+      locationId: formData.locationId, referenceDate: formData.referenceDate || '', pastExpiryConfirmed: formData.pastExpiryConfirmed,
+    }, lines as OpeningBalanceLine[]);
+    if (res.fatal) { addToast(res.fatal, 'error'); return; }
+    setLines(prev => [...prev, ...res.lines]); // the document stays a Draft
+    setSheetErrors(res.errors);
+    setSheetHeadersState(res.headers);
+    addToast(res.errors.length
+      ? `Loaded ${res.lines.length} line(s). ${res.errors.length} row(s) were rejected: see the list.`
+      : `Loaded ${res.lines.length} line(s) from the sheet.`, res.errors.length ? 'info' : 'success');
   };
 
-  const handleDownloadErrorReport = () => {
-    if (importErrors.length === 0) return;
-    const headers = ['Row', 'Error', 'Row Data'];
-    const rows = importErrors.map(e => [e.row, e.error, JSON.stringify(e.line)]);
-    downloadCsv('ppe_opening_balance_errors', headers, rows);
+  const handleDownloadErrorReport = async () => {
+    if (sheetErrors.length === 0) return;
+    downloadBuffer(await buildErrorSheet(sheetHeadersState, sheetErrors), `${isGR ? 'goods_receipt' : 'opening_balance'}_errors.xlsx`);
   };
-
   let statusVariant: any = 'neutral';
   if (formData.status === 'Approved') statusVariant = 'success';
   if (formData.status === 'Pending Approval') statusVariant = 'warning';
@@ -402,31 +323,43 @@ export default function OpeningBalanceForm() {
     <div className="space-y-6 pb-20 max-w-5xl">
       <PageHeader 
         title={isNew ? (isGR ? 'Record a Goods Receipt (BD-I515)' : 'Post Opening Balance for Location (PPE-024)') : `${isGR ? 'Goods Receipt' : 'Opening Balance'}: ${formData.reference || formData.id}`}
-        subtitle={isGR ? 'New batches from a supplier delivery. Approval only when a Risk Category III item is on it.' : 'Initialize physical inventory count per warehouse before transactions commence'}
+        subtitle={isGR ? 'New batches from a delivery. Supplier and delivery note are optional. Nothing posts until it is approved.' : 'Initialize physical inventory count per warehouse before transactions commence'}
         onBack={() => navigate('/stock/opening-balances')}
         actions={
           <div className="flex space-x-3 items-center">
-            {!isGR && formData.locationId && !isLocationClosed && (
-              <Button variant="secondary" size="sm" onClick={handleCloseLocationOpeningBalance}>
-                <Lock className="w-3.5 h-3.5 mr-1" /> Close Opening Balance
-              </Button>
+            {!isNew && existingDoc && (
+              <Button variant="secondary" size="sm" onClick={() => {
+                const r = cloneOpeningBalance(existingDoc.id, currentUser.id);
+                if (!r.success) { addToast(r.message || 'Could not clone.', 'error'); return; }
+                addToast('Cloned into a new Draft.', 'success');
+                navigate(`/stock/opening-balances/${r.id}`);
+              }}>Clone</Button>
             )}
 
-            {(formData.status === 'Draft' || formData.status === 'Rejected' || isNew) && (
+            {formData.status === 'Draft' && !isNew && (
+              <Button variant="secondary" size="sm" onClick={() => {
+                if (!window.confirm('Cancel this Draft? It cannot be changed afterwards (you can clone it).')) return;
+                const r = cancelOpeningBalance(formData.id!, currentUser.id);
+                if (!r.success) { addToast(r.message || 'Could not cancel.', 'error'); return; }
+                addToast('Draft cancelled.', 'info');
+                navigate('/stock/opening-balances');
+              }}>Cancel Draft</Button>
+            )}
+
+            {(formData.status === 'Draft' || isNew) && (
               <>
                 <Button variant="secondary" onClick={handleSaveDraft} disabled={isLocationClosed}>
                   Save Draft
                 </Button>
-                <Button onClick={handleSubmitApproval} disabled={isLocationClosed || locationHasApprovedBalance || lines.length === 0}>
-                  {needsApproval ? 'Submit for Approval' : 'Post Goods Receipt'}
+                <Button onClick={handleSubmitApproval} disabled={isLocationClosed || lines.length === 0}>
+                  Submit for Approval
                 </Button>
               </>
             )}
-            
-            {formData.status === 'Pending Approval' && isManager && (
+                        {formData.status === 'Pending Approval' && isManager && (
               <>
                 <Button variant="destructive" onClick={() => setShowRejectModal(true)}>Reject</Button>
-                <Button onClick={handleApprove}>Approve & Post Stock</Button>
+                <Button onClick={handleApprove}>Approve & Create Batches</Button>
               </>
             )}
 
@@ -504,7 +437,7 @@ export default function OpeningBalanceForm() {
           {isGR && (
             <>
               <div>
-                <label className="block text-xs font-bold uppercase tracking-wider text-body mb-1">Supplier *</label>
+                <label className="block text-xs font-bold uppercase tracking-wider text-body mb-1">Supplier (optional)</label>
                 <Input
                   value={formData.supplier || ''}
                   onChange={(e) => setFormData({ ...formData, supplier: e.target.value })}
@@ -515,7 +448,7 @@ export default function OpeningBalanceForm() {
                 {errors.supplier && <p className="text-xs text-red-500 mt-1">{errors.supplier}</p>}
               </div>
               <div>
-                <label className="block text-xs font-bold uppercase tracking-wider text-body mb-1">Delivery Note *</label>
+                <label className="block text-xs font-bold uppercase tracking-wider text-body mb-1">Delivery Note (optional)</label>
                 <Input
                   value={formData.deliveryNote || ''}
                   onChange={(e) => setFormData({ ...formData, deliveryNote: e.target.value })}
@@ -539,7 +472,7 @@ export default function OpeningBalanceForm() {
               <option value="">Select Location...</option>
               {validLocations.map(loc => (
                 <option key={loc.id} value={loc.id}>
-                  {loc.code} - {loc.name} ({loc.stockCondition}) {loc.openingBalanceClosed ? '[CLOSED]' : ''}
+                  {loc.code} - {loc.name} ({loc.stockCondition})
                 </option>
               ))}
             </Select>
@@ -592,12 +525,12 @@ export default function OpeningBalanceForm() {
           {!isReadOnly && !isLocationClosed && (
             <div className="flex items-center gap-2">
               <Button variant="secondary" size="sm" onClick={handleDownloadTemplate}>
-                <Download className="w-3.5 h-3.5 mr-1" /> Template
+                <Download className="w-3.5 h-3.5 mr-1" /> Download Template
               </Button>
               <label className="cursor-pointer">
-                <input type="file" accept=".csv" onChange={handleFileUpload} className="hidden" />
+                <input type="file" accept=".xlsx" onChange={handleFileUpload} className="hidden" />
                 <span className="inline-flex items-center justify-center px-3 py-1.5 text-xs font-semibold rounded bg-canvas border border-border hover:bg-surface text-ink shadow-sm">
-                  <Upload className="w-3.5 h-3.5 mr-1" /> Upload CSV
+                  <Upload className="w-3.5 h-3.5 mr-1" /> Upload Sheet
                 </span>
               </label>
               <Button size="sm" onClick={addLine}>
@@ -607,12 +540,17 @@ export default function OpeningBalanceForm() {
           )}
         </div>
         
-        {importErrors.length > 0 && (
-          <div className="p-3 bg-amber-50 border-b border-amber-200 flex justify-between items-center text-xs text-amber-900">
-            <span>{importErrors.length} row(s) had validation errors and were skipped.</span>
-            <Button size="sm" variant="secondary" onClick={handleDownloadErrorReport}>
-              <Download className="w-3 h-3 mr-1" /> Download Error Report
-            </Button>
+        {sheetErrors.length > 0 && (
+          <div className="border-b border-amber-200 bg-amber-50 text-xs text-amber-900">
+            <div className="p-3 flex justify-between items-center">
+              <span>{sheetErrors.length} row(s) of the sheet were rejected and not added.</span>
+              <Button size="sm" variant="secondary" onClick={handleDownloadErrorReport}>
+                <Download className="w-3 h-3 mr-1" /> Download Error Sheet
+              </Button>
+            </div>
+            <ul className="px-4 pb-3 max-h-32 overflow-auto font-mono text-[11px]">
+              {sheetErrors.slice(0, 50).map(e => <li key={e.row}>Row {e.row}: {e.reason}</li>)}
+            </ul>
           </div>
         )}
 
@@ -623,9 +561,9 @@ export default function OpeningBalanceForm() {
             <thead className="bg-canvas border-b border-border text-body uppercase font-bold">
               <tr>
                 <th className="px-4 py-3">PPE Catalog Item *</th>
-                <th className="px-4 py-3 w-40">Variant / Size</th>
+                <th className="px-4 py-3 w-48">Attributes *</th>
                 <th className="px-4 py-3 w-44">Batch Number *</th>
-                <th className="px-4 py-3 w-36">Mfg Expiry Date</th>
+                <th className="px-4 py-3 w-36">Expiry Date *</th>
                 <th className="px-4 py-3 w-24">Qty *</th>
                 <th className="px-4 py-3 w-28">Cost/Unit</th>
                 {!isReadOnly && <th className="px-4 py-3 w-12"></th>}
@@ -635,7 +573,7 @@ export default function OpeningBalanceForm() {
               {lines.length === 0 ? (
                 <tr>
                   <td colSpan={7} className="px-4 py-8 text-center text-body">
-                    No physical inventory lines entered yet. Click "Add Line" or "Upload CSV".
+                    No physical inventory lines entered yet. Click "Add Line" or "Upload Sheet".
                   </td>
                 </tr>
               ) : lines.map((line, idx) => {
@@ -659,21 +597,27 @@ export default function OpeningBalanceForm() {
                     </td>
 
                     <td className="px-4 py-3 align-top">
-                      {item?.variantAttributeValueIds && item.variantAttributeValueIds.length > 0 ? (
-                        <Select
-                          value={line.variantKey || ''}
-                          onChange={(e) => updateLine(idx, 'variantKey', e.target.value)}
-                          disabled={isReadOnly}
-                        >
-                          <option value="">Select Variant...</option>
-                          {item.variantAttributeValueIds.map(v => (
-                            <option key={v} value={v}>{v}</option>
-                          ))}
-                        </Select>
+                      {groupAttrs(line.ppeItemId).length === 0 ? (
+                        <span className="text-body text-[11px] italic">{line.ppeItemId ? 'No attributes' : 'Pick an item'}</span>
                       ) : (
-                        <span className="text-body text-[11px] italic">None</span>
-                      )}
-                    </td>
+                        <div className="space-y-1.5">
+                          {groupAttrs(line.ppeItemId).map(a => (
+                            <div key={a.id}>
+                              <Select
+                                value={line.attributes?.[a.id] || ''}
+                                onChange={(e) => updateLine(idx, 'attributes', { ...(line.attributes || {}), [a.id]: e.target.value })}
+                                disabled={isReadOnly}
+                                aria-label={a.name}
+                                className={errors[`line-${idx}-attr-${a.id}`] ? 'border-red-500' : ''}
+                              >
+                                <option value="">{a.name}...</option>
+                                {a.values.slice().sort((x, y) => x.sortOrder - y.sortOrder).map(v => <option key={v.id} value={v.id}>{v.value}</option>)}
+                              </Select>
+                              {errors[`line-${idx}-attr-${a.id}`] && <p className="text-[10px] text-red-500">{errors[`line-${idx}-attr-${a.id}`]}</p>}
+                            </div>
+                          ))}
+                        </div>
+                      )}                    </td>
 
                     <td className="px-4 py-3 align-top">
                       <Input
@@ -692,8 +636,9 @@ export default function OpeningBalanceForm() {
                         value={line.expiryDate || ''}
                         onChange={(e) => updateLine(idx, 'expiryDate', e.target.value)}
                         disabled={isReadOnly}
-                        className="text-xs"
+                        className={errors[`line-${idx}-expiry`] ? 'border-red-500 text-xs' : 'text-xs'}
                       />
+                      {errors[`line-${idx}-expiry`] && <p className="text-[10px] text-red-500 mt-1">{errors[`line-${idx}-expiry`]}</p>}
                     </td>
 
                     <td className="px-4 py-3 align-top">

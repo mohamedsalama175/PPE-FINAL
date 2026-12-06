@@ -115,7 +115,7 @@ describe('Epic 12: Serial Numbers', () => {
       const ob = {
         id: 'ob-t', locationId: 'loc-2', referenceDate: '2026-11-01', status: 'Pending Approval' as const,
         preparedBy: STORE_KEEPER, createdAt: '2026-11-01',
-        lines: [{ id: 'l1', ppeItemId: item, batchNumber: 'OB-1', quantity: 99, serialNumbers: ['OB-1', 'OB-2'] }],
+        lines: [{ id: 'l1', ppeItemId: item, attributes: { 'attr-3': 'val-3-1' }, expiryDate: '2030-01-01', batchNumber: 'OB-1', quantity: 99, serialNumbers: ['OB-1', 'OB-2'] }],
       };
       expect(store().saveOpeningBalance(ob).success).toBe(true);
       expect(store().openingBalances.find(o => o.id === 'ob-t')!.lines[0].quantity).toBe(2); // quantity = serial count

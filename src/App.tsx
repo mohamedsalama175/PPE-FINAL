@@ -16,6 +16,9 @@ import Kits from './pages/Kits';
 import KitForm from './pages/KitForm';
 import Stock from './pages/Stock';
 import CountVariance from './pages/CountVariance';
+import StockBalanceReport from './pages/StockBalanceReport';
+import StockCard from './pages/StockCard';
+import ReportSchedules from './pages/ReportSchedules';
 import StockAdjustments from './pages/StockAdjustments';
 import StockAdjustmentForm from './pages/StockAdjustmentForm';
 import Transfers from './pages/Transfers';
@@ -79,6 +82,9 @@ export default function App() {
           <Route path="stock/adjustments" element={<StockAdjustments />} />
           <Route path="stock/adjustments/new" element={<StockAdjustmentForm />} />
           <Route path="stock/count-variance" element={<CountVariance />} />
+          <Route path="reports/stock-balance" element={<StockBalanceReport />} />
+          <Route path="reports/stock-card" element={<StockCard />} />
+          <Route path="reports/schedules" element={<ReportSchedules />} />
           <Route path="stock/transfers" element={<Transfers />} />
           <Route path="stock/transfers/new" element={<TransferForm />} />
           <Route path="stock/opening-balances" element={<OpeningBalances />} />

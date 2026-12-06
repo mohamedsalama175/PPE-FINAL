@@ -1,5 +1,6 @@
 import * as React from 'react';
 import { Bell } from 'lucide-react';
+import { useNavigate } from 'react-router-dom';
 import { format } from 'date-fns';
 import { usePPEStore } from '../../store/useStore';
 import { cn } from '../../lib/utils';
@@ -8,6 +9,7 @@ import { cn } from '../../lib/utils';
 export function NotificationBell() {
   const { notifications, currentUser, notificationsFor, markNotificationsRead } = usePPEStore();
   const [open, setOpen] = React.useState(false);
+  const navigate = useNavigate();
   const mine = React.useMemo(() => notificationsFor(currentUser), [notifications, currentUser]); // eslint-disable-line react-hooks/exhaustive-deps
   const unread = mine.filter(n => !n.read);
 
@@ -32,7 +34,7 @@ export function NotificationBell() {
             <button
               key={n.id}
               type="button"
-              onClick={() => markNotificationsRead([n.id])}
+              onClick={() => { markNotificationsRead([n.id]); if (n.link) { setOpen(false); navigate(n.link); } }}
               className={cn('w-full text-start px-3 py-2 border-b border-border last:border-b-0 text-xs hover:bg-canvas cursor-pointer', !n.read && 'bg-blue-50/60')}
             >
               <div className="flex justify-between gap-2">
